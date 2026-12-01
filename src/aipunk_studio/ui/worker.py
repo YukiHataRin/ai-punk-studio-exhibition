@@ -18,15 +18,14 @@ class PipelineWorker(QThread):
     ready = Signal(str)  # 推論裝置說明
     recording = Signal(str, bool)  # (錄製目錄, 是否錄製中)
 
-    def __init__(self, cfg, segmentation=True, parent=None, source_factory=None, pipeline_factory=Pipeline,
-                 publisher=None):
+    def __init__(self, cfg, segmentation=True, parent=None, source_factory=None, pipeline_factory=Pipeline):
         super().__init__(parent)
         self._lock = threading.Lock()
         self._output = None
         self.runner = CaptureRunner(
             cfg, segmentation, source_factory, pipeline_factory,
             on_status=self.status.emit, on_ready=self.ready.emit,
-            on_output=self._store, on_recording=self.recording.emit, publisher=publisher,
+            on_output=self._store, on_recording=self.recording.emit,
         )
         self.cfg = self.runner.cfg
 

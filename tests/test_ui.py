@@ -52,10 +52,9 @@ class FakeWorker(QObject):
 
     recording = Signal(str, bool)
 
-    def __init__(self, cfg, segmentation, parent=None, source_factory=None, publisher=None):
+    def __init__(self, cfg, segmentation, parent=None, source_factory=None):
         super().__init__(parent)
         self.cfg, self.updates, self.output = cfg, {}, (fake_output(), {"fps": 29.5, "depth": True})
-        self.runner = type("Runner", (), {"publisher": publisher})()
 
     def start(self):
         self.ready.emit("YOLO：測試 · MediaPipe：測試")
@@ -240,53 +239,6 @@ class MainWindowTest(unittest.TestCase):
         self.assertEqual(w.worker.cfg["source"]["kind"], "rgb")
         self.assertEqual(w.worker.cfg["source"]["index"], 2)
         w.stop()
-        w.close()
-
-    def test_stream_toggle(self):
-        import copy
-        cfg = copy.deepcopy(CFG)
-        cfg["stream"]["port"] = 0  # 隨機可用埠
-        w = MainWindow(cfg, worker_factory=FakeWorker, enable_3d=False, camera_discover=None)
-        w.inspector.stream_enabled_box.setChecked(True)
-        self.assertIsNotNone(w.stream)
-        self.assertIn("ws://127.0.0.1:", w.inspector.stream_info.text())
-        w.start()
-        self.assertIs(w.worker.runner.publisher, w.stream)  # 開始時把串流交給擷取迴圈
-        w.inspector.stream_enabled_box.setChecked(False)
-        self.assertIsNone(w.stream)
-        self.assertIsNone(w.worker.runner.publisher)
-        self.assertEqual(w.inspector.stream_info.text(), "未啟用")
-        w.stop()
-        w.close()
-
-    def test_stream_port_setting(self):
-        """介面可改埠號：串流關閉時才能改，開啟時鎖定；埠號被占用時顯示錯誤、取消勾選並解除鎖定。"""
-        import copy
-        import socket
-        cfg = copy.deepcopy(CFG)
-        w = MainWindow(cfg, worker_factory=FakeWorker, enable_3d=False, camera_discover=None)
-        port_box = w.inspector.stream_port_box
-        self.assertEqual(port_box.value(), cfg["stream"]["port"])  # 預設值來自設定（含 --ws-port）
-        port_box.setValue(0)  # 0 = 自動選可用埠
-        self.assertEqual(w.cfg["stream"]["port"], 0)
-        w.inspector.stream_enabled_box.setChecked(True)
-        self.assertIsNotNone(w.stream)
-        self.assertFalse(port_box.isEnabled())
-        w.inspector.stream_enabled_box.setChecked(False)
-        self.assertTrue(port_box.isEnabled())
-
-        busy = socket.socket()
-        busy.bind(("127.0.0.1", 0))
-        busy.listen()
-        try:
-            port_box.setValue(busy.getsockname()[1])
-            w.inspector.stream_enabled_box.setChecked(True)
-            self.assertIsNone(w.stream)
-            self.assertFalse(w.inspector.stream_enabled_box.isChecked())
-            self.assertTrue(port_box.isEnabled())
-            self.assertIn("WebSocket", w.status.text())
-        finally:
-            busy.close()
         w.close()
 
     def test_initial_camera_and_depth_chip(self):

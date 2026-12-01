@@ -20,7 +20,6 @@ dependencies = [
     "lap>=0.5.12",
     "scipy>=1.11",                      # 舞蹈指標的凸包體積
     "onnxruntime>=1.20",                # RTMPose 推論（CoreML / CPU）
-    "websockets>=14,<18",               # WebSocket 串流
     "cv2-enumerate-cameras>=1.4,<2",
     "PySide6>=6.8,<6.12",               # Qt 介面；6.12.0 在 offscreen 建立 QOpenGLWidget 時會崩潰（CI 三平台皆然）
     "qt-material>=2.17,<3",

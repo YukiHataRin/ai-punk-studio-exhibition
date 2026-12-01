@@ -4,7 +4,7 @@
 
 用 **Orbbec Astra Pro** 深度相機即時追蹤同台的多位舞者：YOLO11 分割與 BoT-SORT 賦予每人穩定編號，
 RTMPose 估計關節，再結合深度換算成真實尺度的 3D 骨架，即時計算動作強度、左右協調、身體擴展、重心穩定、
-流暢度等九項指標。附桌面介面、headless 伺服器、WebSocket 串流、錄製與回放。
+流暢度等九項指標。附桌面介面、錄製與回放。
 
 ![演算法架構](docs/figures/architecture_preview.png)
 
@@ -16,7 +16,6 @@ RTMPose 估計關節，再結合深度換算成真實尺度的 3D 骨架，即�
 - **九項舞蹈動作指標**：每位舞者各自計算動作強度、左右平衡與協調、身體擴展、軌跡曲率、重心高度與晃動、出力程度、急動度
 - **即時介面**：總覽頁（五種畫面模式、可旋轉 3D 視圖、指標表格）與指標頁（每人照片＋九項指標即時曲線）
 - **任何攝影機都能用**：選 Astra Pro 為深度實測，選一般 webcam 時 3D 改由身體尺寸估計
-- **WebSocket 串流與 headless 伺服器**：每幀推送 ID、距離、3D／2D 關節、指標與輪廓；可不開視窗只當伺服器（[API 文件](docs/API.md)）
 - **錄製與回放**：RGB 影片 + 16-bit 深度 + 每幀 3D 骨架，可不接相機回放，骨架與指標可轉 CSV
 - **跨平台**：macOS、Linux、Windows 共用同一份程式
 
@@ -152,7 +151,7 @@ uv sync                                            # 依新的 uv.lock 更新套
 | 主畫面 | **疊圖**：RGB + 遮罩 + 2D 骨架 + ID／距離<br>**並排 3D**：左疊圖、右 3D 視圖（左鍵拖曳旋轉、滾輪縮放）<br>**深度**：對齊後深度疊在 RGB 上，檢查對齊<br>**僅骨架**：黑底骨架<br>**僅輪廓**：黑底，只畫每人遮罩外框 |
 | 指標表格 | 每位舞者一列：ID、距離、實測關節數、九項指標；灰色表示指標來自推估骨架 |
 | 指標分頁 | 左側每位舞者的照片（外框為代表色），右側九項指標最近 20 秒的曲線 |
-| 右側設定 | 來源、圖層開關、分割信心值、骨架模型、平滑強度、對齊微調、串流（開關與埠號）、錄製 |
+| 右側設定 | 來源、圖層開關、分割信心值、骨架模型、平滑強度、對齊微調、錄製 |
 | 下方 | 狀態、**● 錄製**、截圖 |
 
 - 實心關節點 = 深度實測，空心 = 推估；沒偵測到的關節不會畫出
@@ -198,40 +197,12 @@ uv sync                                            # 依新的 uv.lock 更新套
 
 座標系為 RGB 相機座標系：**x 向右、y 向下、z 朝前**，單位公尺。
 
-### WebSocket 串流與 Headless 伺服器
-
-不開視窗、只當伺服器：
-
-```bash
-.venv/bin/python -m aipunk_studio --headless                          # 自動選 Astra Pro，ws://127.0.0.1:8765
-.venv/bin/python -m aipunk_studio --headless --camera "j5 WebCam JVCU100"
-.venv/bin/python -m aipunk_studio --headless --ws-host 0.0.0.0        # 開放區域網路其他裝置連線
-.venv/bin/python -m aipunk_studio --headless --record                 # 同時錄製
-.venv/bin/python -m aipunk_studio --headless --play recordings/<時間>   # 用錄影當來源
-```
-
-`Ctrl-C` 結束（或加 `--duration 秒數`）。有視窗時，在右側「串流（WebSocket）」勾選「啟用」，或啟動時加 `--ws`；埠號可在同一區修改（串流關閉時才能改，0 為自動選可用埠），也可以用 `--ws-port` 指定。
-
-用戶端範例：
-
-```bash
-.venv/bin/python examples/ws_client.py                  # 終端機印出每幀摘要
-.venv/bin/python examples/ws_client.py --json > s.jsonl # 存原始訊息
-```
-
-瀏覽器：在 `examples/` 執行 `python3 -m http.server`，再開 `http://127.0.0.1:8000/web_viewer.html`，會即時畫出輪廓、骨架、位置與指標。
-
-訊息格式、每個欄位的意義、座標系、`null` 的規則與 Python / JavaScript 範例，請參閱 **[WebSocket API 文件](docs/API.md)**。
-
-> **安全性**：預設只綁 `127.0.0.1`。改成 `0.0.0.0` 後同一網路的任何裝置都能連線讀取資料，連線**沒有加密也沒有驗證**，請只在可信任的網路使用。
-
 ### 設定
 
 所有參數在 [`config/default.toml`](config/default.toml)，常調的有：
 
 | 區段 | 參數 | 說明 |
 |---|---|---|
-| `[stream]` | `host` `port` `contours` `max_fps` | WebSocket 綁定位址、埠號、是否附輪廓、推送上限 |
 | `[webcam]` | `hfov_deg` | 一般攝影機的水平視角（預設 70°，依攝影機規格調整可讓估計距離更準）|
 | `[skeleton]` | `est_torso_m` `est_shoulder_m` | 沒有深度時估計距離用的身體尺寸 |
 | `[extrinsics]` | `translation` | 深度與 RGB 的對齊；可在介面「深度」模式用滑桿微調後填回 |

@@ -1,6 +1,6 @@
 """擷取迴圈（不依賴 Qt）：開來源、載模型、逐幀跑 Pipeline，透過回呼回報結果。
 
-Qt 介面（ui/worker.py）與 headless 伺服器（apps/headless.py）共用這個迴圈。
+Qt 介面（ui/worker.py）使用這個迴圈。
 設定變更透過 update() 丟進待套用清單，由擷取執行緒在下一幀開始前套用。
 """
 
@@ -19,16 +19,14 @@ def _noop(*args, **kwargs):
 
 class CaptureRunner:
     def __init__(self, cfg, segmentation=True, source_factory=None, pipeline_factory=Pipeline,
-                 on_status=_noop, on_ready=_noop, on_output=_noop, on_recording=_noop, publisher=None):
+                 on_status=_noop, on_ready=_noop, on_output=_noop, on_recording=_noop):
         """回呼都在擷取執行緒呼叫：
-        on_status(str)、on_ready(裝置說明)、on_output(FrameOutput, metrics)、on_recording(目錄, 是否錄製中)。
-        publisher：有 start_session(cfg, has_depth) 與 publish(out, metrics) 的物件（例如 StreamServer），可省略。"""
+        on_status(str)、on_ready(裝置說明)、on_output(FrameOutput, metrics)、on_recording(目錄, 是否錄製中)。"""
         self.cfg = copy.deepcopy(cfg)  # 擷取執行緒專用，外部改設定一律走 update()
         self.segmentation = segmentation
         self.source_factory = source_factory
         self.pipeline_factory = pipeline_factory
         self.on_status, self.on_ready, self.on_output, self.on_recording = on_status, on_ready, on_output, on_recording
-        self.publisher = publisher
         self.recorder = None
         self._lock = threading.Lock()
         self._pending = {}
@@ -111,8 +109,6 @@ class CaptureRunner:
 
             source = self._open_source()
             has_depth = getattr(source, "has_depth", True)
-            if self.publisher is not None:
-                self.publisher.start_session(self.cfg, has_depth)
             self.on_status("等待影像…" if has_depth else "等待影像…（沒有深度，3D 為估計值）")
 
             last, frames, t0, fps, live = 0.0, 0, time.perf_counter(), 0.0, False
@@ -140,8 +136,6 @@ class CaptureRunner:
                     self.on_status("即時中")
                 metrics = {"fps": fps, "depth": depth is not None, "has_depth": has_depth,
                            "recorded_frames": None if self.recorder is None else self.recorder.index}
-                if self.publisher is not None:
-                    self.publisher.publish(out, metrics)
                 self.on_output(out, metrics)
         finally:
             if self.recorder is not None:

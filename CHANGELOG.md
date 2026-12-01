@@ -4,6 +4,9 @@
 每個版本在 GitHub 上都有對應的 tag（例如 `v0.4.0`），可用 `git checkout v0.4.0` 切換。
 
 ## 未發布
+- **展場版：移除 WebSocket 串流與 headless 模式**：刪除 `io/stream.py`、`apps/headless.py`、`apps/cv_viewer.py`、`docs/API.md` 與 `examples/`；
+  移除 `--headless --ws --no-ws --ws-host --ws-port --record --duration --cv` 參數、介面的「串流」區、`[stream]` 設定與 `websockets` 依賴；
+  `CaptureRunner` 與 `PipelineWorker` 不再有 `publisher` 參數
 - **改用 uv 管理環境**（取代 conda + requirements.txt）：套件定義在 `pyproject.toml`、版本鎖定在 `uv.lock`；
   `uv sync` 一個指令完成安裝，Python 3.11 由 uv 自動下載。OpenCV 衝突由 uv override 處理，不再需要手動移除 opencv-python。
   Linux / Windows 以 `--extra cpu | cu126 | cu130` 選擇 PyTorch 版本（RTX 50 系列用 cu130）。啟動檔改用 `.venv`

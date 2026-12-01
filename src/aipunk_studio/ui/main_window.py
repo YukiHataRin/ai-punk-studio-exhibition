@@ -13,7 +13,6 @@ from PySide6.QtWidgets import (
 )
 
 from ..config import PROJECT_ROOT, resolve
-from ..io.stream import StreamServer
 from .worker import PipelineWorker
 from ..sensors.discovery import apply_camera, discover_cameras, select_camera
 from .camera_discovery import CameraDiscovery
@@ -39,7 +38,6 @@ class MainWindow(QMainWindow):
         self.camera_discover = camera_discover
         self.initial_camera = initial_camera  # CLI --camera：名稱、裝置 ID 或編號
         self.discovery = None
-        self.stream = None  # WebSocket 伺服器（跨開始／停止保留）
         self.last_has_depth = True
         self.pending_start = False  # 按下開始時攝影機清單還沒好，等列舉完再開始
         self.recording_dir = None
@@ -178,8 +176,6 @@ class MainWindow(QMainWindow):
         menu.addAction(close)
 
         self.set_mode(self.mode)
-        if cfg["stream"]["enabled"]:
-            self.set_streaming(True)
         self.timer = QTimer(self)
         self.timer.setInterval(16)
         self.timer.timeout.connect(self.refresh)
@@ -198,44 +194,7 @@ class MainWindow(QMainWindow):
         self.mode_buttons[mode].setChecked(True)  # 按鈕群組為互斥，其餘自動取消
         self.set_mode(mode)
 
-    # ---- WebSocket 串流 ----
-    def set_streaming(self, enabled):
-        if enabled and self.stream is None:
-            s = self.cfg["stream"]
-            try:
-                self.stream = StreamServer(s["host"], s["port"], s).start()
-            except RuntimeError as error:
-                self.status.setText(str(error))
-                self.inspector.stream_enabled_box.blockSignals(True)
-                self.inspector.stream_enabled_box.setChecked(False)
-                self.inspector.stream_enabled_box.blockSignals(False)
-                return
-            if self.worker:
-                self.stream.start_session(self.worker.cfg, self.last_has_depth)
-        elif not enabled and self.stream is not None:
-            stream, self.stream = self.stream, None
-            if self.worker:
-                self.worker.runner.publisher = None
-            stream.stop()
-        if self.worker:
-            self.worker.runner.publisher = self.stream
-        self.inspector.set_streaming(self.stream is not None)
-        self.update_stream_info()
-
-    def update_stream_info(self):
-        if self.stream is None:
-            self.inspector.stream_info.setText("未啟用")
-        else:
-            lan = "" if self.stream.host in ("127.0.0.1", "localhost") else "（區域網路可連線）"
-            self.inspector.stream_info.setText(f"{self.stream.url}{lan} · {self.stream.client_count} 個用戶端")
-
     def on_setting(self, key, value):
-        if key == "stream_enabled":
-            self.set_streaming(value)
-            return
-        if key == "stream_port":
-            self.cfg["stream"]["port"] = int(value)  # 下次開啟串流時生效
-            return
         if key in PIPELINE_KEYS:
             self.pipeline_settings[key] = value
             if self.worker:
@@ -311,7 +270,7 @@ class MainWindow(QMainWindow):
             from ..sensors.playback import PlaybackSource
             source_factory = lambda cfg, path=self.playback: PlaybackSource(path)  # noqa: E731
         self.worker = self.worker_factory(self.worker_config(), self.segmentation, self,
-                                          source_factory=source_factory, publisher=self.stream)
+                                          source_factory=source_factory)
         self.worker.status.connect(self.status.setText)
         self.worker.recording.connect(self.on_recording)
         self.worker.ready.connect(self.inspector.device.setText)
@@ -409,8 +368,6 @@ class MainWindow(QMainWindow):
         self.inspector.show_metrics(out, metrics)
         self.last_has_depth = metrics.get("has_depth", True)
         self.set_chips(True, metrics["depth"], metrics["fps"], self.last_has_depth)
-        if self.stream is not None:
-            self.update_stream_info()
         if metrics.get("recorded_frames") is not None and self.recording_dir:
             self.status.setText(f"● 錄製中 · {metrics['recorded_frames']} 幀 · {self.recording_dir}")
 
@@ -434,5 +391,4 @@ class MainWindow(QMainWindow):
             self.stop()
             event.ignore()
         else:
-            self.set_streaming(False)
             event.accept()

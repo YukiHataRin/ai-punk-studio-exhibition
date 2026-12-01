@@ -2,8 +2,8 @@
 
 分層（上層可以 import 下層，下層不 import 上層）：
 
-    ui · apps                              Qt 介面 · headless 伺服器與其他入口
-    pipeline                               單幀流程與擷取迴圈（介面與 headless 共用）
+    ui · apps                              Qt 介面 · 應用程式入口
+    pipeline                               單幀流程與擷取迴圈
     sensors · perception · io · render     影像來源 · 模型推論 · 錄製與串流 · 繪圖資料
     core                                   純演算法（numpy、scipy、OpenCV）
 
