@@ -9,8 +9,10 @@
     │   → 只把「訪客」的 TrackedPerson 交給 CardBuilder.update() 與畫面                            │
     │   → 依 SceneState 切換 IdleScreen / VisitorScreen，並呼叫 show_frame()                       │
     └──────────────────────────────────────────────────────────────────────────────────────────────┘
-    線 B：CardBuilder（exhibit/metric_labels）與 VisitorScreen（exhibit/widgets/visitor_screen、person_card）
-    線 C：IdleScreen、3D 視圖（ui/widgets/view3d_widget、render/scene3d）、展場視覺風格（exhibit/theme、render/overlay）
+    觀眾頁：CardBuilder（exhibit/metric_labels）→ VisitorScreen（widgets/visitor_screen）組合
+            StageView（舞台 2D：compose、widgets/stage_view）、DataBand（數據帶）、Stage3DView（QPainter 3D）
+    待機頁：IdleScreen（widgets/idle_screen）；轉場：ScanWipe（widgets/scan_wipe）；視覺代幣：exhibit/theme
+    設計說明見 docs/exhibit-design.md
 
 約定：
 - 時間 t 一律是單調遞增的秒數（與 FrameOutput 同一個時間基準，只用差值，不當作牆上時間）。
@@ -39,6 +41,8 @@ if TYPE_CHECKING:
 # =====================================================================================
 
 PRIVACY_MODES = ("camera", "silhouette")
+VIEW3D_MODES = ("painter", "gl", "off")
+MAX_VISITORS = 4   # 訪客代表色只有 4 個名額（theme.VISITOR_COLORS）；同時呈現的上限不能超過
 
 
 @dataclass(frozen=True)
@@ -55,12 +59,14 @@ class ExhibitConfig:
     # ---- 誰算訪客（SceneTracker）----
     min_distance_m: float = 0.5             # 太近（量測不穩）或太遠（背景路人、海報人像）都不算
     max_distance_m: float = 5.0
-    max_visitors: int = 4                   # 同時呈現的上限，超過時取最近的人
+    max_visitors: int = 4                   # 同時呈現的上限（1–4），超過時取最近的人
     arrive_s: float = 0.4                   # 持續符合條件這麼久才算「到達」，避免一閃而過的誤偵測
     leave_s: float = 1.5                    # 不符合條件這麼久才算「離開」，避免被短暫遮擋就消失
     idle_after_s: float = 3.0               # 最後一位訪客離開後再等這麼久才回到待機畫面，避免畫面閃爍
     # ---- 觀眾版面 ----
     privacy: str = "camera"                 # camera：顯示真實影像｜silhouette：只顯示身體輪廓與骨架
+    mirror: bool = True                     # 左右翻轉成鏡子（2D 與 3D 一起）：觀眾往左走，畫面上的自己也往左
+    view3d: str = "painter"                 # 3D 視圖：painter＝QPainter 自繪投影｜gl＝OpenGL 備援｜off＝不顯示
     card_metrics: tuple[str, ...] = ("vitality", "stretch", "balance", "steadiness")  # 資訊卡顯示哪些訪客指標
     # ---- 監控（Supervisor）----
     stall_s: float = 5.0                    # 超過這麼久沒有新影格就視為斷線並重連
@@ -69,13 +75,15 @@ class ExhibitConfig:
     def __post_init__(self):
         if not 0 < self.min_distance_m < self.max_distance_m:
             raise ValueError("exhibit：需要 0 < min_distance_m < max_distance_m")
-        if self.max_visitors < 1:
-            raise ValueError("exhibit：max_visitors 至少為 1")
+        if not 1 <= self.max_visitors <= MAX_VISITORS:
+            raise ValueError(f"exhibit：max_visitors 必須介於 1 到 {MAX_VISITORS}（訪客色只有 {MAX_VISITORS} 個名額）")
         for name in ("arrive_s", "leave_s", "idle_after_s", "stall_s"):
             if getattr(self, name) <= 0:
                 raise ValueError(f"exhibit：{name} 必須大於 0")
         if self.privacy not in PRIVACY_MODES:
             raise ValueError(f"exhibit：privacy 必須是 {PRIVACY_MODES} 之一")
+        if self.view3d not in VIEW3D_MODES:
+            raise ValueError(f"exhibit：view3d 必須是 {VIEW3D_MODES} 之一")
         if not self.card_metrics or len(set(self.card_metrics)) != len(self.card_metrics):
             raise ValueError("exhibit：card_metrics 不可為空或重複")
         unknown = [k for k in self.card_metrics if k not in VISITOR_METRIC_KEYS]
@@ -202,8 +210,7 @@ class VisitorMetricSpec:
     """
 
     key: str
-    label: str      # 資訊卡上的短名稱（2–3 個字）
-    hint: str       # 一句話說明，給訪客看
+    label: str      # 資訊卡上的名稱：單一詞彙（2–3 個字）。觀眾畫面的文字越少越好，一律用詞、不用句子
     source: str     # 來源的舞蹈指標鍵（METRIC_KEYS 之一）
     lo: float
     hi: float
@@ -213,14 +220,14 @@ class VisitorMetricSpec:
 
 # 初始範圍是依指標定義估的，之後要用展場實際錄影校準（Phase 3）。校準只改這張表。
 VISITOR_METRICS = (
-    VisitorMetricSpec("vitality", "動感", "你的身體現在動得多有活力", "energy", 0.5, 100.0, scale="log"),
-    VisitorMetricSpec("stretch", "伸展", "身體舒展開來佔據的空間", "expansion", 0.03, 0.30),
-    VisitorMetricSpec("balance", "平衡", "左右兩邊動作的相似程度", "sync_velocity", 0.0, 1.0),
-    VisitorMetricSpec("rhythm", "協調", "左右同步（高）或輪流擺動（低）", "sync_correlation", -1.0, 1.0),
-    VisitorMetricSpec("steadiness", "穩定", "身體重心有多穩", "sway", 0.0, 0.25, invert=True),
-    VisitorMetricSpec("smoothness", "流暢", "動作有多連貫、不突兀", "jerk", 1e3, 1e8, scale="log", invert=True),
-    VisitorMetricSpec("power", "力度", "動作使出的力氣", "torque", 1.0, 500.0, scale="log"),
-    VisitorMetricSpec("roundness", "圓轉", "手腳畫出的軌跡有多圓", "curvature", 0.0, 20.0),
+    VisitorMetricSpec("vitality", "動感", "energy", 0.5, 100.0, scale="log"),
+    VisitorMetricSpec("stretch", "伸展", "expansion", 0.03, 0.30),
+    VisitorMetricSpec("balance", "平衡", "sync_velocity", 0.0, 1.0),
+    VisitorMetricSpec("rhythm", "協調", "sync_correlation", -1.0, 1.0),
+    VisitorMetricSpec("steadiness", "穩定", "sway", 0.0, 0.25, invert=True),
+    VisitorMetricSpec("smoothness", "流暢", "jerk", 1e3, 1e8, scale="log", invert=True),
+    VisitorMetricSpec("power", "力度", "torque", 1.0, 500.0, scale="log"),
+    VisitorMetricSpec("roundness", "圓轉", "curvature", 0.0, 20.0),
 )
 VISITOR_METRIC_KEYS = tuple(m.key for m in VISITOR_METRICS)
 VISITOR_METRIC_BY_KEY = {m.key: m for m in VISITOR_METRICS}
@@ -244,7 +251,6 @@ class VisitorMetric:
     label: str
     value: float | None       # 0–1 量表（已平滑）；None＝目前量不到，畫面顯示空量表而不是 0
     display: str              # 已格式化的文字，例如「78%」；量不到時為「—」
-    hint: str
     estimated: bool = False   # True＝來自推估骨架而非深度實測（沒有深度相機時全部為 True）
 
 
@@ -253,11 +259,12 @@ class VisitorCard:
     """一位訪客要顯示的全部資料。畫面元件只依這個物件繪製，不需要知道九項原始指標。"""
 
     track_id: int
-    color: str                          # 代表色（#rrggbb），與畫面上的骨架、輪廓一致
+    color: str                          # 代表色（#rrggbb）＝ theme.VISITOR_COLORS[slot]，畫面上所有屬於這個人的東西都用它
     distance_m: float | None
     distance_estimated: bool            # True＝距離是推估值（顯示時加 ≈）
     stature_m: float | None             # 身高估計：鼻到較低腳踝的垂直距離 + 0.12 m；任一關節非實測則 None
     metrics: tuple[VisitorMetric, ...]  # 依 ExhibitConfig.card_metrics 的順序
+    slot: int = 0                       # 訪客名額 0–3：到達時取最小的空名額、離開後釋出；決定代表色與條紋方向（theme.STRIPE_ANGLES[slot]）
 
 
 @runtime_checkable
@@ -291,3 +298,22 @@ class LiveScreenWidget(ScreenWidget, Protocol):
 
     def show_frame(self, out: FrameOutput, cards: Sequence[VisitorCard]) -> None:
         """out.people 為全部人物，cards 只含訪客；畫面只應繪製有卡片的人。"""
+
+
+@runtime_checkable
+class StageWidget(LiveScreenWidget, Protocol):
+    """觀眾頁的 2D 舞台（左側大畫面）：影像、身體色塊、骨架、身高尺寸線、殘影都畫在這裡。
+
+    cfg.mirror 為真時整個畫面（含骨架與 anchors）都左右翻轉。anchors() 回傳「最近一次 show_frame 之後」每位訪客
+    在舞台上的水平中心位置（舞台寬度的比例 0–1，已套用鏡像），供數據帶把欄位對齊到人的正下方。
+    """
+
+    def anchors(self) -> dict[int, float]:
+        """{track_id: 0–1}；只含有卡片的人，量不到位置（沒有框也沒有關節）的人不出現。"""
+
+
+@runtime_checkable
+class Stage3DWidget(Protocol):
+    """觀眾頁的 3D 視圖（右側直幅）。people 只含訪客；cards 提供每個人的名額與代表色。cfg.mirror 為真時左右翻轉。"""
+
+    def show_people(self, people: Sequence[TrackedPerson], cards: Sequence[VisitorCard]) -> None: ...

@@ -1,43 +1,40 @@
-"""待機頁：沒有訪客時佔滿整個螢幕，吸引路過的人走近。
+"""待機頁：沒有訪客時佔滿整個螢幕，吸引路過的人走進鏡頭。設計見 docs/exhibit-design.md 第 2 節。
 
-全程由程式產生（不用外部圖檔、字型檔或網路），單一執行緒、QPainter 繪製：
-深色背景上有流動的粒子光軌、透視地板格線、兩個程序化舞動的火柴人（動作捕捉風格：粗骨架、關節外暈、
-手腕腳踝拖尾、追蹤框），中央是大標題與引導語，底部是一條會捲動的警示膠帶（龐克味），標題偶爾做 RGB 錯位的故障特效。
+絹印海報的畫法，不靠光暈與粒子：純 BG 底、y=1000 一條地平線、四角裁切記號；左側兩行堆疊的巨大標題
+「AI PUNK／STUDIO」底下墊一層桃紅（套色不準）；右上角「入鏡」加一個向下的三角；底部一條緊湊的數據列；
+主視覺是一個等身大的人側身走過畫面，身體是條紋色塊的單一剪影（先把所有肢體畫到離屏圖層合成一個剪影，
+再用 SourceAtop 蓋上條紋，外加代表色輪廓），疊上 INK 骨架與方形關節，身後留五道殘影。人形畫在標題上層，
+深色填底會遮住標題文字，形成前後層次。
+
+所有座標以 1080p 為設計基準，依螢幕短邊等比縮放（直立的 1080×1920 與橫幕 1080p 的字級相同）。快取：背景、地平線、標題、「入鏡」、量表名稱都畫在
+一張靜態底圖；條紋圖樣依角度預先建好；人形圖層只在姿勢改變時重畫，殘影重用舊圖層的像素。
+只更新變動的區域（人形與殘影的外框、量表列、狀態點、標題錯位的範圍）。
 
 只在「場景為 IDLE 且 widget 可見」時才跑動畫（QTimer 約 30 fps）；切到 ACTIVE 或被隱藏就停止計時器。
-沒有按鈕、游標提示或任何錯誤文字。動畫狀態推進的邏輯在 idle_motion.py（純 numpy，可單獨測試）。
+沒有按鈕、游標提示或任何錯誤文字；觀眾看得到的文字只有標題、「入鏡」與量表名稱。
+動畫狀態推進的邏輯在 idle_motion.py（純 numpy，可單獨測試）；繪製時不呼叫 time，時間一律由 advance(dt) 傳入。
 """
 
-import sys
+import math
 import time
+from types import SimpleNamespace
 
 import numpy as np
-from PySide6.QtCore import QLineF, QPointF, QRectF, Qt, QTimer
-from PySide6.QtGui import (QBrush, QColor, QFont, QFontMetrics, QLinearGradient, QPainter, QPen, QPixmap,
-                           QRadialGradient)
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, QTimer
+from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QImage, QPainter, QPainterPath, QPen, QPixmap, QPolygonF, QRegion, QTransform
 from PySide6.QtWidgets import QWidget
 
-from ...render.colors import track_hex
-from ...ui.theme import CJK_FONTS
 from .. import theme
-from ..contracts import SceneState
+from ..contracts import VISITOR_METRIC_BY_KEY, ExhibitConfig, SceneState, SupervisorStatus
 from . import idle_motion as motion
 
-# 之後展場人員可能修改的文字
-IDLE_TITLE = "AI Punk Studio"
-IDLE_TAGLINE = "走到鏡頭前，看見你的身體數據"
-IDLE_TAPE = "AI PUNK STUDIO  //  MOTION CAPTURE  //  BODY DATA  //  "
+# 觀眾看得到的詞
+IDLE_TITLE_LINES = ("AI PUNK", "STUDIO")
+IDLE_CUE = "入鏡"
 
-# (水平位置比例, 相位, bpm, 顏色, 追蹤標籤)：兩位站在左右兩側，不擋住中央的文字
-FIGURES = (
-    (0.125, 0.0, 104.0, track_hex(1), "ID 01"),
-    (0.875, 2.1, 112.0, track_hex(2), "ID 02"),
-)
-PARTICLE_COLORS = (theme.ACCENT, theme.PUNK_PINK, track_hex(3))
-FIGURE_HEIGHT = 0.42      # 火柴人身高佔螢幕高度的比例
-FOOT_Y = 0.86             # 腳底的垂直位置（螢幕高度比例）
-HORIZON_Y = 0.60          # 地板格線的地平線
-TRAIL_FRAMES = 12
+AMBER = theme.VISITOR_COLORS[2]      # 重連中的狀態點（琥珀）
+DOT_FAILED = theme.VISITOR_COLORS[1]  # 失敗的狀態點（桃紅，恆亮；PUNK_PINK 只給標題）
+MAX_METERS = 6
 
 
 def _qcolor(value, alpha=1.0):
@@ -46,11 +43,17 @@ def _qcolor(value, alpha=1.0):
     return c
 
 
-def _font(px_size, bold=True, spacing=0.0):
-    font = QFont()
-    font.setFamilies(CJK_FONTS.get(sys.platform, CJK_FONTS["linux"]))
-    font.setPixelSize(max(1, int(px_size)))
-    font.setBold(bold)
+def _mix(a, b, t):
+    """a 佔 t、b 佔 1-t 的混色（回傳 QColor，不透明）。"""
+    ca, cb = QColor(a), QColor(b)
+    return QColor(round(ca.red() * t + cb.red() * (1 - t)), round(ca.green() * t + cb.green() * (1 - t)),
+                  round(ca.blue() * t + cb.blue() * (1 - t)))
+
+
+def _measure_font(text, size_px, bold, spacing):
+    if text.isascii():
+        return theme.display_font(size_px, bold, spacing)
+    font = theme.cjk_font(size_px, bold)
     if spacing:
         font.setLetterSpacing(QFont.SpacingType.PercentageSpacing, 100 + spacing)
     return font
@@ -58,30 +61,51 @@ def _font(px_size, bold=True, spacing=0.0):
 
 def fit_font_px(text, size_px, max_width, bold=True, spacing=0.0):
     """文字寬度超過 max_width 時等比縮小字級（窄螢幕、直式螢幕時標題才不會被切到）。"""
-    width = QFontMetrics(_font(size_px, bold, spacing)).horizontalAdvance(text)
+    width = QFontMetrics(_measure_font(text, size_px, bold, spacing)).horizontalAdvance(text)
     if width <= max_width:
         return size_px
     return max(8, int(size_px * max_width / width))
 
 
+def dev_image(size, dpr, fmt=QImage.Format.Format_ARGB32_Premultiplied, fill=0):
+    """以「邏輯尺寸 × dpr」的實體像素建立 QImage 並標上 devicePixelRatio；繪製時仍用邏輯座標。"""
+    img = QImage(max(1, math.ceil(size.width() * dpr - 1e-6)), max(1, math.ceil(size.height() * dpr - 1e-6)), fmt)
+    img.setDevicePixelRatio(dpr)
+    img.fill(fill)
+    return img
+
+
+def logical_rect(img, x, y):
+    """DPR 圖層在畫面上佔的邏輯外框。"""
+    size = img.deviceIndependentSize()
+    return QRect(x, y, math.ceil(size.width() - 1e-6), math.ceil(size.height() - 1e-6))
+
+
 class IdleScreen(QWidget):
-    """實作 ScreenWidget：set_scene(IDLE) 時播放待機動畫。"""
+    """實作 ScreenWidget：set_scene(IDLE) 時播放待機動畫；set_status() 接 Supervisor 狀態給右下角的點。"""
 
     def __init__(self, exhibit_cfg=None, parent=None):
         super().__init__(parent)
-        self.cfg = exhibit_cfg
+        self.cfg = exhibit_cfg or ExhibitConfig()
         self.setObjectName("idleScreen")
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
         self.setAutoFillBackground(False)
         self._idle = True            # 尚未收到 set_scene 前視為待機（程式一啟動就是沒人的狀態）
-        self.t = 0.0                 # 動畫時間（秒），只在計時器執行時推進
-        self.particles = motion.ParticleField(n=64, colors=len(PARTICLE_COLORS))
-        self.trails = [motion.TrailRing(TRAIL_FRAMES) for _ in FIGURES]
+        self.t = 0.0                 # 動畫時間（秒），只在 advance 推進
+        self._status = SupervisorStatus.RUNNING   # 尚未收到狀態前當作正常
+        self.metric_keys = tuple(self.cfg.card_metrics)[:MAX_METERS]
+        self.walker = motion.Walker(1920 / theme.TUNE["WALKER_HEIGHT"])   # 寬度在第一次排版時依實際尺寸重設
+        self.meters = [motion.SegmentMeter() for _ in self.metric_keys]
+        self.echoes = motion.EchoRing(step=theme.TUNE["WALKER_ECHO_STEP"])
+        self.dpr_override = None     # 測試用：指定 devicePixelRatio（None 則依繪製目標）
+        self._paint_dpr = None       # 最近一次繪製目標的縮放
+        self._lay = None             # 版面與靜態快取（隨尺寸與 DPR 重建）
+        self._hatch = {}             # 條紋圖樣快取 {(角度, 顏色, 間距, 線寬): QPixmap}
+        self._pose = None            # 目前姿勢的像素幾何（advance 時算好）
+        self._body = None            # 目前人形圖層 (QImage, x, y)；姿勢改變時才重畫
+        self._glitch = None
+        self._dirty_prev = QRect()
         self._last_tick = None
-        self._bg = None              # 背景快取 (尺寸, QPixmap)
-        self._tape = None            # 膠帶單元快取 (尺寸, QPixmap)
-        self._title = None           # 標題版面與點陣圖快取
-        self._tint_cache = {}
         self._timer = QTimer(self)
         self._timer.setInterval(round(1000 / theme.IDLE_FPS))
         self._timer.setTimerType(Qt.TimerType.PreciseTimer)
@@ -92,6 +116,13 @@ class IdleScreen(QWidget):
     def set_scene(self, state):
         self._idle = state is SceneState.IDLE
         self._sync_timer(self.isVisible())
+
+    def set_status(self, status):
+        """Supervisor 狀態 → 右下角 10×10 的狀態點（觀眾看不到任何文字）。"""
+        if status is not self._status:
+            self._status = status
+            if self._lay is not None:
+                self.update(self._lay.dot_rect)
 
     @property
     def animating(self):
@@ -113,272 +144,480 @@ class IdleScreen(QWidget):
         self._sync_timer(False)
         super().hideEvent(ev)
 
+    # ------------------------------------------------------------------ 狀態點
+
+    def status_dot(self, t=None):
+        """(顏色 #rrggbb, 不透明度)：RUNNING 為 ACID；重連、載入、連線中為琥珀 0.5 Hz 慢閃；FAILED 為桃紅恆亮。"""
+        t = self.t if t is None else t
+        if self._status is SupervisorStatus.RUNNING:
+            return theme.ACID, 1.0
+        if self._status is SupervisorStatus.FAILED:
+            return DOT_FAILED, 1.0
+        return AMBER, 0.15 + 0.85 * (0.5 + 0.5 * math.cos(2 * math.pi * 0.5 * t))
+
     # ------------------------------------------------------------------ 動畫推進
 
     def _on_tick(self):
         now = time.monotonic()
         dt = 1 / theme.IDLE_FPS if self._last_tick is None else now - self._last_tick
         self._last_tick = now
+        old = self._figure_rect()
+        sig = self._meter_signature()
+        glitch = self._glitch is not None
         self.advance(dt)
-        self.update()
+        lay = self._layout()
+        region = QRegion(old.united(self._figure_rect()))
+        if self._meter_signature() != sig:
+            region += lay.row_rect
+        if self._status in (SupervisorStatus.LOADING, SupervisorStatus.CONNECTING, SupervisorStatus.RECONNECTING):
+            region += lay.dot_rect
+        if glitch or self._glitch is not None:
+            region += lay.title_rect
+        self.update(region)
 
     def advance(self, dt):
         """推進動畫 dt 秒（過大的 dt 會被截斷，避免卡頓後畫面跳一大步）。"""
         dt = min(max(dt, 0.0), 0.1)
+        lay = self._layout()
         self.t += dt
-        self.particles.step(dt)
-        for ring, (_, phase, bpm, _, _) in zip(self.trails, FIGURES):
-            ring.push(motion.dance_pose(self.t, phase, bpm)[list(motion.TRAIL_JOINTS)])
+        was_gap = self.walker.in_gap
+        self.walker.advance(dt)
+        gap = self.walker.in_gap
+        if gap or was_gap != gap:
+            self.echoes.clear()          # 離場後與新一趟開始時都不留舊的殘影
+        self._update_pose(lay)
+        self._body = None
+        if not gap and self.echoes.tick(dt):
+            echo = self._echo_layer()
+            if echo is not None:
+                self.echoes.push(echo)
+        w = self.walker
+        ratio = w.current_speed / w.speed
+        for i, (key, meter) in enumerate(zip(self.metric_keys, self.meters)):
+            meter.update(motion.meter_target(key, i, w.phase, w.arms, ratio, self.t, not gap), dt)
+        self._glitch = motion.glitch_state(self.t)
+
+    # ------------------------------------------------------------------ 版面（隨尺寸重建）
+
+    def device_pixel_ratio(self):
+        """目前快取使用的 DPR：測試注入值優先，其次是最近一次繪製目標的縮放（視窗換螢幕或 render() 到高解析度
+        QPixmap 時下一次繪製就會更新），最後才是 devicePixelRatioF()。"""
+        if self.dpr_override:
+            return float(self.dpr_override)
+        return self._paint_dpr or max(1.0, float(self.devicePixelRatioF()))
+
+    def _layout(self):
+        w, h = max(self.width(), 2), max(self.height(), 2)
+        dpr = self.device_pixel_ratio()
+        if self._lay is None or self._lay.key != (w, h, dpr):
+            resized = self._lay is None or self._lay.key[:2] != (w, h)
+            self._lay = self._build_layout(w, h, dpr)
+            if resized:
+                self.walker.reset(w / self._lay.hpx)
+            self._hatch.clear()
+            self.echoes.clear()       # 殘影的實體像素與新 DPR 不符，丟掉重取樣
+            self._body = None
+            self._update_pose(self._lay)
+        return self._lay
+
+    def _build_layout(self, w, h, dpr=1.0):
+        # 設計單位 u：以短邊為準（橫幕 1080p 時 u = 1；直立的 1080×1920 也是 u = 1，字級才不會被放大成兩倍）。
+        # 垂直方向：頂部元素從上緣算起，底部元素（地平線、標題、數據列）從下緣算起，下緣留 80 u。
+        u = min(w, h) / theme.BASE_HEIGHT
+        L = SimpleNamespace(key=(w, h, dpr), w=w, h=h, u=u, dpr=dpr)
+        px = lambda size: max(1, round(size * u))    # noqa: E731
+        L.px = px
+        L.horizon = h - round(80 * u)
+        # 人形：窄螢幕（直式）時縮小，避免超出畫面；速度與身高同比例
+        L.wu = min(u, w / 1100.0)
+        L.hpx = theme.TUNE["WALKER_HEIGHT"] * L.wu
+        L.ground = float(L.horizon)
+
+        # ---- 標題 ----
+        portrait = w < h
+        margin = 72 * u
+        max_w = (w - 2 * margin) if portrait else (0.60 * w - margin)
+        widest = max(IDLE_TITLE_LINES, key=len)
+        L.title_px = fit_font_px(widest, px(theme.FONT_PX["display"]), max_w, True)
+        font = theme.display_font(L.title_px)
+        fm = QFontMetrics(font)
+        pitch = 0.8 * L.title_px
+        cap = fm.capHeight()
+        if portrait:      # 直立：標題放上方，下方留給人形
+            base2 = 300 * u + cap + pitch
+        else:
+            base2 = L.horizon - 40 * u
+        baselines = [base2 - pitch * (len(IDLE_TITLE_LINES) - 1 - i) for i in range(len(IDLE_TITLE_LINES))]
+        rects = []
+        for line, base in zip(IDLE_TITLE_LINES, baselines):
+            tb = fm.tightBoundingRect(line)
+            rects.append(QRectF(margin, base - cap, tb.right() - tb.left() + 1, cap))
+        ink = rects[0]
+        for r in rects[1:]:
+            ink = ink.united(r)
+        pink_dx, pink_dy = px(6), px(4)
+        wide_dx = px(motion.GLITCH_PINK)
+        pad = px(motion.GLITCH_SHIFT[1]) + 4
+        L.title_font = font
+        L.title_baselines = baselines
+        L.title_ink_rect = ink
+        L.title_rect = QRect(int(ink.left()) - pad, int(ink.top()) - 4, int(ink.width()) + 2 * pad + wide_dx,
+                             int(ink.height()) + 8 + pink_dy)
+        L.title_rect = L.title_rect.intersected(QRect(0, 0, w, L.horizon))
+        L.pink_off = (pink_dx, pink_dy)
+        L.pink_off_wide = (wide_dx, pink_dy)
+        tb0 = fm.tightBoundingRect(widest)
+        L.title_left_bearing = tb0.left()
+
+        def title_image(color):
+            img = dev_image(L.title_rect.size(), dpr)
+            q = QPainter(img)
+            q.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+            q.setFont(font)
+            q.setPen(QColor(color))
+            for line, base in zip(IDLE_TITLE_LINES, baselines):
+                q.drawText(QPointF(margin - tb0.left() - L.title_rect.x(), base - L.title_rect.y()), line)
+            q.end()
+            return img
+        L.title_ink = title_image(theme.INK)
+        L.title_pink = title_image(theme.PUNK_PINK)
+
+        # ---- 「入鏡」與三角 ----
+        cue_font = theme.cjk_font(px(64))
+        cfm = QFontMetrics(cue_font)
+        cue_w = cfm.horizontalAdvance(IDLE_CUE)
+        cue_x = min(1560 * u, w - cue_w - margin)
+        if portrait:
+            cue_x = w - cue_w - margin
+        cue_y = 96 * u
+        L.cue_font, L.cue_pos = cue_font, QPointF(cue_x, cue_y + 0.86 * px(64))
+        tri_w, tri_h = px(40), px(28)
+        tri_y = cue_y + 0.86 * px(64) + cfm.descent() + px(16)
+        cx = cue_x + cue_w / 2
+        L.cue_tri = QPolygonF([QPointF(cx - tri_w / 2, tri_y), QPointF(cx + tri_w / 2, tri_y), QPointF(cx, tri_y + tri_h)])
+
+        # ---- 數據列：名稱＋10 格量表 ----
+        L.row_rect = QRect(round(margin), L.horizon + round(10 * u), w - round(margin) - round(120 * u), px(52))
+        label_font = theme.cjk_font(px(theme.FONT_PX["word"]), True)
+        lfm = QFontMetrics(label_font)
+        labels = [VISITOR_METRIC_BY_KEY[k].label for k in self.metric_keys]
+        label_ws = [lfm.horizontalAdvance(s) for s in labels]
+        cells = motion.SegmentMeter.CELLS
+        avail = w - margin - 120 * u - margin
+        cell_w, cell_gap, label_gap, group_gap = 18.0, 4.0, 16.0, 56.0
+        fitted = False
+        while not fitted:    # 放不下時先縮小組距，再縮小格寬，最後才少顯示一組（極窄的螢幕）
+            for group_gap in (56.0, 40.0, 24.0, 12.0):
+                for scale in (1.0, 0.85, 0.7, 0.55):
+                    cw, cg = cell_w * scale * u, cell_gap * scale * u
+                    total = sum(lw + label_gap * u + cells * cw + (cells - 1) * cg for lw in label_ws) + group_gap * u * (len(labels) - 1)
+                    fitted = total <= avail
+                    if fitted:
+                        break
+                if fitted:
+                    break
+            if not fitted and len(labels) > 1:
+                labels, label_ws = labels[:-1], label_ws[:-1]
+            else:
+                fitted = True
+        L.shown = len(labels)
+        L.cell_w, L.cell_gap = cw, cg
+        L.cell_h = px(20)
+        row_mid = L.row_rect.top() + L.row_rect.height() / 2
+        L.label_font = label_font
+        L.labels = []          # [(文字, 基線位置)]
+        L.cells = []           # [[QRectF ×10] 每個量表一列]
+        x = margin
+        for text, lw in zip(labels, label_ws):
+            base = row_mid + (lfm.ascent() - lfm.descent()) / 2
+            L.labels.append((text, QPointF(x, base)))
+            x += lw + label_gap * u
+            row = []
+            for _ in range(cells):
+                row.append(QRectF(x, row_mid - L.cell_h / 2, cw, L.cell_h))
+                x += cw + cg
+            L.cells.append(row)
+            x += group_gap * u - cg
+
+        # ---- 狀態點：右下角 10×10 ----
+        d = px(10)
+        L.dot_rect = QRect(w - round(96 * u) - d, round(row_mid - d / 2), d, d)
+
+        # ---- 靜態底圖 ----
+        base_img = dev_image(QSize(w, h), dpr, QImage.Format.Format_RGB32, QColor(theme.BG))
+        q = QPainter(base_img)
+        q.setRenderHint(QPainter.RenderHint.Antialiasing)
+        q.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        thick = px(2)
+        q.fillRect(0, L.horizon, w, thick, QColor(theme.LINE_HI))
+        inset, arm = px(24), px(24)
+        for x0, y0, sx, sy in ((inset, inset, 1, 1), (w - inset, inset, -1, 1), (inset, h - inset, 1, -1), (w - inset, h - inset, -1, -1)):
+            q.fillRect(QRectF(min(x0, x0 + sx * arm), y0 - (thick / 2), arm, thick), QColor(theme.LINE_HI))
+            q.fillRect(QRectF(x0 - thick / 2, min(y0, y0 + sy * arm), thick, arm), QColor(theme.LINE_HI))
+        q.drawImage(L.title_rect.x() + pink_dx, L.title_rect.y() + pink_dy, L.title_pink)
+        q.drawImage(L.title_rect.topLeft(), L.title_ink)
+        q.setFont(cue_font)
+        q.setPen(QColor(theme.ACID))
+        q.drawText(L.cue_pos, IDLE_CUE)
+        q.setPen(Qt.PenStyle.NoPen)
+        q.setBrush(QColor(theme.ACID))
+        q.drawPolygon(L.cue_tri)
+        q.setFont(label_font)
+        q.setPen(_qcolor(theme.MUTED, theme.TUNE["LABEL_ALPHA"]))
+        for text, pos in L.labels:
+            q.drawText(pos, text)
+        q.end()
+        L.base = base_img
+        return L
+
+    # ------------------------------------------------------------------ 人形
+
+    def _update_pose(self, lay):
+        """目前姿勢 → 像素幾何（膠囊、頭、骨架點）與外框。"""
+        joints = self.walker.pose()
+        caps, head = motion.body_shapes(joints)
+        k, ground = lay.hpx, lay.ground
+        jx, jy = joints[:, 0] * k, ground - joints[:, 1] * k
+        c = np.empty_like(caps)
+        c[:, [0, 3]] = caps[:, [0, 3]] * k
+        c[:, [1, 4]] = ground - caps[:, [1, 4]] * k
+        c[:, [2, 5]] = np.maximum(caps[:, [2, 5]] * k, 1.0)
+        hx, hy, rx, ry, tilt = head
+        head_px = (hx * k, ground - hy * k, rx * k, ry * k, math.degrees(tilt))
+        pad = lay.px(3) + 3
+        xs = np.concatenate([c[:, 0] - c[:, 2], c[:, 3] - c[:, 5], c[:, 0] + c[:, 2], c[:, 3] + c[:, 5], [hx * k - ry * k, hx * k + ry * k]])
+        ys = np.concatenate([c[:, 1] - c[:, 2], c[:, 4] - c[:, 5], c[:, 1] + c[:, 2], c[:, 4] + c[:, 5], [head_px[1] - ry * k, head_px[1] + ry * k]])
+        rect = QRect(int(math.floor(xs.min())) - pad, int(math.floor(ys.min())) - pad,
+                     int(math.ceil(xs.max() - xs.min())) + 2 * pad + 1, int(math.ceil(ys.max() - ys.min())) + 2 * pad + 1)
+        rect = rect.intersected(QRect(0, 0, lay.w, lay.h))
+        self._pose = SimpleNamespace(caps=c, head=head_px, jx=jx, jy=jy, rect=rect, pelvis=(jx[motion.PELVIS], jy[motion.PELVIS]),
+                                     visible=(not self.walker.in_gap) and not rect.isEmpty())
+
+    def hatch_tile(self, angle, color, px, dpr=None):
+        """條紋圖樣（依角度、DPR 預先建好、快取）：間距 HATCH_PITCH、線寬約 2 px、代表色 HATCH_ALPHA。
+
+        px 為依螢幕縮放的函式。圖樣以實體像素畫（間距與線寬乘 dpr），再標上 devicePixelRatio，
+        所以 DPR 2 的螢幕上條紋仍是 2 個實體像素寬的銳利線。
+        """
+        dpr = self._layout().dpr if dpr is None else dpr
+        pitch, thick = px(theme.TUNE["HATCH_PITCH"]), px(2)
+        key = (angle, color, pitch, thick, dpr)
+        tile = self._hatch.get(key)
+        if tile is None:
+            col = _qcolor(color, theme.TUNE["HATCH_ALPHA"])
+            pp, tt = max(1, round(pitch * dpr)), max(1, round(thick * dpr))      # 實體像素
+            size = max(2, round(pp * math.sqrt(2))) if angle in (45, 135) else pp
+            tile = QPixmap(size, size)
+            tile.fill(Qt.GlobalColor.transparent)
+            q = QPainter(tile)
+            if angle == 0:
+                q.fillRect(0, 0, size, tt, col)
+            elif angle == 90:
+                q.fillRect(0, 0, tt, size, col)
+            else:
+                q.setRenderHint(QPainter.RenderHint.Antialiasing)
+                q.setPen(QPen(col, tt, Qt.PenStyle.SolidLine, Qt.PenCapStyle.FlatCap))
+                e = tt * 2
+                for k in (-1, 0, 1):
+                    if angle == 45:      # 右斜 /
+                        q.drawLine(QPointF(k * size - e, size + e), QPointF((k + 1) * size + e, -e))
+                    else:                # 左斜 \
+                        q.drawLine(QPointF(k * size - e, -e), QPointF((k + 1) * size + e, size + e))
+            q.end()
+            tile.setDevicePixelRatio(dpr)
+            self._hatch[key] = tile
+        return tile
+
+    def _body_layer(self):
+        """目前姿勢的人形圖層 (QImage, x, y)；沒有可畫的就回傳 None。同一個姿勢只畫一次。"""
+        if self._body is not None:
+            return self._body
+        pose, lay = self._pose, self._layout()
+        if pose is None or not pose.visible:
+            return None
+        rect = pose.rect
+        img = dev_image(rect.size(), lay.dpr)
+        color = self.walker.color
+        outline = lay.px(3)
+        p = QPainter(img)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.translate(-rect.x(), -rect.y())
+        # 輪廓：把每個膠囊各放大 outline px 先畫一層代表色（比描邊快很多），再畫真正大小的深色填底
+        self._paint_shapes(p, pose, outline, QColor(color))
+        self._paint_shapes(p, pose, 0.0, _mix(color, theme.BG, 0.22))
+        # 條紋：只蓋在已有像素（剪影＋輪廓）上；圖樣釘在骨盆，跟著身體走
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceAtop)
+        p.resetTransform()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        p.setBrushOrigin(QPoint(round(pose.pelvis[0]) - rect.x(), round(pose.pelvis[1]) - rect.y()))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(self.hatch_tile(self.walker.stripe_angle, color, lay.px))
+        p.drawRect(0, 0, rect.width(), rect.height())
+        p.end()
+        self._body = (img, rect.x(), rect.y())
+        return self._body
+
+    def _echo_layer(self):
+        """殘影用的圖層 (QImage, x, y)：只有 3 px 輪廓與條紋，沒有深色填底。
+
+        殘影疊在標題上時只露出細線，不會把白色字蓋成一塊髒灰。做法：先畫放大的實心剪影（輪廓＋內部），
+        再用 DestinationOut 與「條紋的反相圖樣」把真實剪影內、條紋以外的部分挖掉，只剩外圈與條紋。
+        取樣頻率低（每 WALKER_ECHO_STEP 秒一次），只多兩次剪影填色。繪製時不透明度再乘 HATCH_ALPHA，
+        讓條紋的濃度與本體一致。
+        """
+        pose, lay = self._pose, self._layout()
+        if pose is None or not pose.visible:
+            return None
+        rect = pose.rect
+        color = self.walker.color
+        img = dev_image(rect.size(), lay.dpr)
+        p = QPainter(img)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.translate(-rect.x(), -rect.y())
+        self._paint_shapes(p, pose, lay.px(3), QColor(color))
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationOut)
+        p.setBrushOrigin(QPoint(round(pose.pelvis[0]), round(pose.pelvis[1])))
+        self._paint_shapes(p, pose, 0.0, QBrush(self.hatch_gap_tile(self.walker.stripe_angle, lay.px)))
+        p.end()
+        return img, rect.x(), rect.y()
+
+    def hatch_gap_tile(self, angle, px):
+        """條紋的反相圖樣：條紋處透明、其餘不透明（殘影用來挖掉條紋以外的部分）。"""
+        dpr = self._layout().dpr
+        key = ("gap", angle, px(theme.TUNE["HATCH_PITCH"]), px(2), dpr)
+        tile = self._hatch.get(key)
+        if tile is None:
+            lines = self.hatch_tile(angle, "#ffffff", px, dpr).toImage().convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
+            lines.setDevicePixelRatio(1.0)     # 以實體像素 1:1 疊上去（條紋圖樣本身已標了 DPR）
+            tile = QPixmap(lines.size())
+            tile.fill(QColor("#000000"))
+            q = QPainter(tile)
+            q.setCompositionMode(QPainter.CompositionMode.CompositionMode_DestinationOut)
+            for _ in range(3):             # 線條本身帶 HATCH_ALPHA，連挖三次讓線條處幾乎全透明
+                q.drawImage(0, 0, lines)
+            q.end()
+            tile.setDevicePixelRatio(dpr)
+            self._hatch[key] = tile
+        return tile
+
+    @staticmethod
+    def _paint_shapes(p, pose, grow, fill):
+        """把所有肢體（錐形膠囊）與頭橢圓用同一個顏色疊畫成單一剪影；grow 為每個形狀向外放大的 px。"""
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(fill)
+        for x1, y1, r1, x2, y2, r2 in pose.caps:
+            r1, r2 = r1 + grow, r2 + grow
+            poly = motion.hull_polygon(x1, y1, r1, x2, y2, r2)
+            if poly is not None:
+                p.drawPolygon(QPolygonF([QPointF(*pt) for pt in poly]))
+            p.drawEllipse(QPointF(x1, y1), r1, r1)
+            p.drawEllipse(QPointF(x2, y2), r2, r2)
+        # 頭：把橢圓路徑先轉好再畫，不旋轉 painter（否則紋理筆刷會跟著旋轉，殘影的條紋會斷成虛線）
+        hx, hy, rx, ry, tilt = pose.head
+        path = QPainterPath()
+        path.addEllipse(QPointF(0, 0), rx + grow, ry + grow)
+        p.drawPath(QTransform().translate(hx, hy).rotate(tilt).map(path))
+
+    def _figure_rect(self):
+        """人形加殘影目前會畫到的外框（更新區域用）。"""
+        rect = QRect()
+        if self._pose is not None and self._pose.visible:
+            rect = self._pose.rect
+        for (img, x, y), _ in self.echoes.newest_first():
+            rect = rect.united(logical_rect(img, x, y))
+        return rect
+
+    def _meter_signature(self):
+        return (self.walker.slot, tuple(m.states() for m in self.meters))
 
     # ------------------------------------------------------------------ 繪製
 
-    def _background(self, w, h):
-        if self._bg is None or self._bg[0] != (w, h):
-            pm = QPixmap(w, h)
-            pm.fill(QColor(theme.BG))
-            p = QPainter(pm)
-            glow = QRadialGradient(QPointF(w / 2, h * 0.5), max(w, h) * 0.55)
-            glow.setColorAt(0.0, _qcolor(theme.ACCENT, 0.13))
-            glow.setColorAt(0.6, _qcolor(theme.ACCENT, 0.03))
-            glow.setColorAt(1.0, _qcolor("#000000", 0.45))
-            p.fillRect(0, 0, w, h, QBrush(glow))
-            p.end()
-            self._bg = ((w, h), pm)
-        return self._bg[1]
-
-    def _tape_unit(self, h):
-        """膠帶的一個重複單元（含底色），尺寸依螢幕高度。"""
-        tape_h = theme.px(46, h)
-        if self._tape is None or self._tape[0] != (h,):
-            font = _font(theme.px(24, h), True, 8)
-            unit_w = QFontMetrics(font).horizontalAdvance(IDLE_TAPE)
-            pm = QPixmap(max(unit_w, 1), tape_h)
-            pm.fill(QColor(theme.ACCENT))
-            p = QPainter(pm)
-            p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
-            p.setFont(font)
-            p.setPen(QColor(theme.BG))
-            p.drawText(QRectF(0, 0, unit_w, tape_h), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, IDLE_TAPE)
-            p.end()
-            self._tape = ((h,), pm)
-        return self._tape[1]
-
     def paintEvent(self, ev):
-        w, h = self.width(), self.height()
-        if w < 2 or h < 2:
-            return
         p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
-        p.drawPixmap(0, 0, self._background(w, h))
-        self._draw_floor(p, w, h)
-        self._draw_particles(p, w, h)
-        for i, spec in enumerate(FIGURES):
-            self._draw_figure(p, w, h, i, spec)
-        self._draw_scan(p, w, h)
-        self._draw_title(p, w, h)
-        self._draw_tape(p, w, h)
+        # 真正的繪製目標（例如 render() 到 2 倍的 QPixmap）的縮放優先（deviceTransform 含 DPR），快取才會和輸出像素一一對應
+        if not self.dpr_override:
+            self._paint_dpr = max(1.0, round(p.deviceTransform().m11(), 3))
+        lay = self._layout()
+        r = ev.rect().intersected(QRect(0, 0, lay.w, lay.h))
+        if r.isEmpty():
+            p.end()
+            return
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+        d = lay.dpr
+        p.drawImage(QRectF(r), lay.base, QRectF(r.x() * d, r.y() * d, r.width() * d, r.height() * d))
+        p.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+        if self._glitch is not None and r.intersects(lay.title_rect):
+            self._draw_glitch(p, lay)
+
+        pose = self._pose
+        if pose is not None and pose.visible:
+            for (img, x, y), alpha in reversed(self.echoes.newest_first()):
+                if r.intersects(logical_rect(img, x, y)):
+                    p.setOpacity(alpha * theme.TUNE["HATCH_ALPHA"])
+                    p.drawImage(x, y, img)
+            p.setOpacity(1.0)
+            body = self._body_layer()
+            if body is not None and r.intersects(pose.rect):
+                p.drawImage(body[1], body[2], body[0])
+                p.setRenderHint(QPainter.RenderHint.Antialiasing)
+                self._draw_skeleton(p, lay, pose)
+        if r.intersects(lay.row_rect):
+            self._draw_meters(p, lay)
+        if r.intersects(lay.dot_rect):
+            color, alpha = self.status_dot()
+            p.fillRect(lay.dot_rect, _qcolor(color, alpha))
         p.end()
 
-    def _draw_floor(self, p, w, h):
-        y0 = h * HORIZON_Y
-        accent = QColor(theme.ACCENT)
-        vp = QPointF(w / 2, y0)
-        lines = QLineF
-        # 放射線（固定）
-        pen = QPen(_qcolor(theme.ACCENT, 0.16), max(1.0, h / 1080))
-        p.setPen(pen)
-        count = 18
-        p.drawLines([lines(vp, QPointF(w / 2 + (i - count / 2) * w * 0.115, h)) for i in range(count + 1)])
-        # 橫線：往觀眾方向流動，越近越亮
-        flow = (self.t * 0.12) % 1.0
-        for k in range(12):
-            u = ((k + flow) / 12) ** 2.2
-            y = y0 + (h - y0) * u
-            accent.setAlphaF(0.05 + 0.30 * u)
-            p.setPen(QPen(accent, max(1.0, h / 900)))
-            p.drawLine(QPointF(0, y), QPointF(w, y))
+    def _draw_glitch(self, p, lay):
+        """標題切片錯位：桃紅層偏移加大，墨色層有兩條橫向切片左右錯開。範圍小、不閃爍。"""
+        index, slices = self._glitch
+        tr = lay.title_rect
+        p.fillRect(tr, QColor(theme.BG))
+        dx, dy = lay.pink_off_wide
+        p.drawImage(tr.x() + dx, tr.y() + dy, lay.title_pink)
+        ink = lay.title_ink_rect
+        cuts = []
+        for y0, y1, shift in slices:
+            top, bottom = round(ink.top() + y0 * ink.height()), round(ink.top() + y1 * ink.height())
+            cuts.append((top, bottom, round(shift * lay.u)))
+        p.save()
+        keep = QRegion(tr)
+        for top, bottom, _ in cuts:
+            keep -= QRegion(QRect(tr.x(), top, tr.width(), bottom - top))
+        p.setClipRegion(keep, Qt.ClipOperation.IntersectClip)
+        p.drawImage(tr.topLeft(), lay.title_ink)
+        p.restore()
+        for top, bottom, shift in cuts:
+            d = lay.dpr
+            src = QRectF(0, (top - tr.y()) * d, tr.width() * d, (bottom - top) * d)
+            p.drawImage(QPointF(tr.x() + shift, top), lay.title_ink, src)
 
-    def _draw_particles(self, p, w, h):
-        pos, alpha = self.particles.pos, self.particles.alpha()
-        for i in range(self.particles.n):
-            x, y = pos[i, 0] * w, pos[i, 1] * h
-            color = _qcolor(PARTICLE_COLORS[self.particles.color[i]], 0.7 * alpha[i])
-            length = (0.015 + self.particles.speed[i] * 0.45) * h
-            width = self.particles.size[i] * h / 1080
-            p.setPen(QPen(color, width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-            p.drawLine(QPointF(x, y), QPointF(x, y + length))
-
-    def _draw_figure(self, p, w, h, index, spec):
-        fx, phase, bpm, color, tag = spec
-        size = min(h * FIGURE_HEIGHT, w * 0.24)          # 窄螢幕時縮小，避免超出畫面
-        margin = size * 0.62                              # 手臂伸展與追蹤框的半寬，貼邊時往內推
-        cx, foot = min(max(w * fx, margin), w - margin), h * FOOT_Y
-
-        def to_screen(j):
-            j = np.atleast_2d(j)
-            return np.c_[cx + j[:, 0] * size, foot - j[:, 1] * size]
-
-        joints = to_screen(motion.dance_pose(self.t, phase, bpm))
-        pt = [QPointF(x, y) for x, y in joints]
-
-        # 地板光圈
-        ring_w, ring_h = size * 0.42, size * 0.09
-        p.setPen(QPen(_qcolor(color, 0.55), max(1.5, size / 250)))
-        p.setBrush(QBrush(_qcolor(color, 0.08)))
-        p.drawEllipse(QPointF(cx, foot + size * 0.02), ring_w, ring_h)
-        p.setBrush(Qt.BrushStyle.NoBrush)
-
-        # 手腕腳踝拖尾（由舊到新漸亮；分成三段粗細與亮度，減少筆刷切換）
-        hist = [to_screen(x) for x in self.trails[index].history()]
-        tiers = 3
-        for tier in range(tiers):
-            lo, hi = len(hist) * tier // tiers, len(hist) * (tier + 1) // tiers
-            frac = (tier + 1) / tiers
-            p.setPen(QPen(_qcolor(color, 0.75 * frac ** 1.5), max(1.0, size * 0.012 * frac + 1), Qt.PenStyle.SolidLine,
-                          Qt.PenCapStyle.RoundCap))
-            p.drawLines([QLineF(QPointF(*hist[k - 1][j]), QPointF(*hist[k][j]))
-                         for k in range(max(lo, 1), hi) for j in range(len(hist[k]))])
-
-        # 骨頭：外暈 + 實線
-        bones = [QLineF(pt[a], pt[b]) for a, b in motion.BONES]
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, False)   # 外暈很淡，不做抗鋸齒可省下近一半的繪製時間
-        p.setPen(QPen(_qcolor(color, 0.16), size * 0.034, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        p.drawLines(bones)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        p.setPen(QPen(_qcolor(color, 0.95), size * 0.013, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
-        p.drawLines(bones)
-
-        # 頭
-        head_r = motion.HEAD_RADIUS * size
-        p.setPen(QPen(_qcolor(color, 0.95), size * 0.011))
-        p.setBrush(QBrush(_qcolor(color, 0.12)))
-        p.drawEllipse(pt[motion.HEAD], head_r, head_r)
-
-        # 關節：外暈 + 實心
+    def _draw_skeleton(self, p, lay, pose):
+        jx, jy = pose.jx, pose.jy
+        width = lay.px(3)
+        for far in (True, False):
+            pen = QPen(_qcolor(theme.INK, 0.62 if far else 1.0), width, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+            p.setPen(pen)
+            for a, b, is_far in motion.BONES:
+                if is_far == far:
+                    p.drawLine(QPointF(jx[a], jy[a]), QPointF(jx[b], jy[b]))
         p.setPen(Qt.PenStyle.NoPen)
-        for j in range(1, motion.JOINT_COUNT):
-            r = max(2.0, motion.JOINT_RADIUS[j] * size)
-            p.setBrush(QBrush(_qcolor(color, 0.22)))
-            p.drawEllipse(pt[j], r * 2.3, r * 2.3)
-            p.setBrush(QBrush(QColor("#ffffff") if j in motion.TRAIL_JOINTS else _qcolor(color, 1.0)))
-            p.drawEllipse(pt[j], r, r)
-        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        small, big = lay.px(8), lay.px(10)
+        for far in (True, False):
+            p.setBrush(_qcolor(theme.INK, 0.8 if far else 1.0))
+            for j in motion.SMALL_JOINTS:
+                if (j in motion.FAR_JOINTS) == far:
+                    p.drawRect(QRect(round(jx[j] - small / 2), round(jy[j] - small / 2), small, small))
+        p.setBrush(QColor(theme.INK))
+        for j in motion.BIG_JOINTS:
+            p.drawRect(QRect(round(jx[j] - big / 2), round(jy[j] - big / 2), big, big))
 
-        # 追蹤框：四個角落 + 標籤，輕微閃爍
-        blink = 0.55 + 0.35 * np.sin(self.t * 3.0 + index)
-        bx0, bx1, by0, by1 = cx - size * 0.46, cx + size * 0.46, foot - size * 1.16, foot + size * 0.06
-        arm = size * 0.07
-        p.setPen(QPen(_qcolor(color, blink), max(2.0, size / 220), Qt.PenStyle.SolidLine, Qt.PenCapStyle.SquareCap))
-        corners = []
-        for x, y, dx, dy in ((bx0, by0, 1, 1), (bx1, by0, -1, 1), (bx0, by1, 1, -1), (bx1, by1, -1, -1)):
-            corners += [QLineF(x, y, x + dx * arm, y), QLineF(x, y, x, y + dy * arm)]
-        p.drawLines(corners)
-        p.setFont(_font(theme.px(theme.FONT_PX["caption"], h), True, 12))
-        p.setPen(_qcolor(color, 0.9))
-        p.drawText(QPointF(bx0 + arm * 0.3, by0 - size * 0.02), tag)
-
-    def _draw_scan(self, p, w, h):
-        """由上往下掃過的亮線，像掃描儀。"""
-        y = motion.scan_position(self.t) * h
-        band = h * 0.09
-        grad = QLinearGradient(0, y - band, 0, y)
-        grad.setColorAt(0.0, _qcolor(theme.ACCENT, 0.0))
-        grad.setColorAt(1.0, _qcolor(theme.ACCENT, 0.12))
-        p.fillRect(QRectF(0, y - band, w, band), QBrush(grad))
-        p.setPen(QPen(_qcolor(theme.ACCENT, 0.5), max(1.0, h / 540)))
-        p.drawLine(QPointF(0, y), QPointF(w, y))
-
-    def _title_layout(self, w, h):
-        """標題與引導語的字級、版面與快取的點陣圖（尺寸不變時整個重用，每幀只做貼圖）。"""
-        if self._title is not None and self._title["key"] == (w, h):
-            return self._title
-        title_px = fit_font_px(IDLE_TITLE, theme.px(theme.FONT_PX["headline"] * theme.IDLE_TITLE_SCALE, h), w * 0.62, True, 4)
-        tag_px = fit_font_px(IDLE_TAGLINE, theme.px(theme.FONT_PX["card_value"], h), w * 0.6, False, 4)
-        pad = max(4, round(title_px * 0.05))
-        tw = QFontMetrics(_font(title_px, True, 4)).horizontalAdvance(IDLE_TITLE) + 2 * pad + title_px // 2
-        th = round(title_px * 1.3) + 2 * pad
-        gw = QFontMetrics(_font(tag_px, False, 4)).horizontalAdvance(IDLE_TAGLINE) + tag_px
-        gh = round(tag_px * 1.5)
-        cx = w / 2
-        title_pos = QPointF(cx - tw / 2, h * 0.30 - pad)
-        tag_pos = QPointF(cx - gw / 2, title_pos.y() + th - pad + h * 0.045)
-
-        title_pm = QPixmap(tw, th)
-        title_pm.fill(Qt.GlobalColor.transparent)
-        p = QPainter(title_pm)
-        p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
-        p.setFont(_font(title_px, True, 4))
-        rect = QRectF(0, 0, tw, th)
-        spread = max(2.0, title_px * 0.02)
-        p.setPen(_qcolor(theme.ACCENT, 0.22))                # 青綠外暈
-        for dx, dy in ((-spread, 0), (spread, 0), (0, -spread), (0, spread)):
-            p.drawText(rect.translated(dx, dy), Qt.AlignmentFlag.AlignCenter, IDLE_TITLE)
-        p.setPen(QColor(theme.TEXT))
-        p.drawText(rect, Qt.AlignmentFlag.AlignCenter, IDLE_TITLE)
-        p.end()
-
-        tag_pm = QPixmap(gw, gh)
-        tag_pm.fill(Qt.GlobalColor.transparent)
-        p = QPainter(tag_pm)
-        p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
-        p.setFont(_font(tag_px, False, 4))
-        p.setPen(QColor(theme.TEXT))
-        p.drawText(QRectF(0, 0, gw, gh), Qt.AlignmentFlag.AlignCenter, IDLE_TAGLINE)
-        p.end()
-
-        self._title = {"key": (w, h), "title_px": title_px, "title_pm": title_pm, "tag_pm": tag_pm,
-                       "title_pos": title_pos, "tag_pos": tag_pos, "pad": pad}
-        return self._title
-
-    def _draw_title(self, p, w, h):
-        lay = self._title_layout(w, h)
-        title_pm, tag_pm, pos = lay["title_pm"], lay["tag_pm"], lay["title_pos"]
-        breath = 0.5 + 0.5 * np.sin(self.t * 2 * np.pi / 2.4)
-
-        g = motion.glitch_amount(self.t)
-        if g > 0.02:   # 故障：粉紅與青綠兩層左右錯位（只在短暫爆發時才多畫這兩層）
-            off = g * lay["title_px"] * 0.12
-            p.save()
-            p.setCompositionMode(QPainter.CompositionMode.CompositionMode_Plus)
-            for dx, dy, col in ((-off, 0, theme.PUNK_PINK), (off, off * 0.3, theme.ACCENT)):
-                p.drawPixmap(QPointF(pos.x() + dx, pos.y() + dy), self._tinted(title_pm, col))
-            p.restore()
-        p.drawPixmap(pos, title_pm)
-
-        # 標題下方的色條：青綠 → 桃紅，隨呼吸伸縮
-        cx = w / 2
-        bar_w = w * (0.16 + 0.05 * breath)
-        bar_y = pos.y() + title_pm.height() - lay["pad"] + h * 0.012
-        grad = QLinearGradient(cx - bar_w / 2, 0, cx + bar_w / 2, 0)
-        grad.setColorAt(0.0, QColor(theme.ACCENT))
-        grad.setColorAt(1.0, QColor(theme.PUNK_PINK))
-        p.fillRect(QRectF(cx - bar_w / 2, bar_y, bar_w, max(3.0, h * 0.006)), QBrush(grad))
-
-        p.setOpacity(0.75 + 0.25 * breath)
-        p.drawPixmap(lay["tag_pos"], tag_pm)
-        p.setOpacity(1.0)
-
-    def _tinted(self, pm, color):
-        """把點陣圖的不透明部分染成單一顏色（故障特效用，只快取最近一次的標題）。"""
-        cache = self._tint_cache.get(color)
-        if cache is None or cache[0] is not pm:
-            out = QPixmap(pm.size())
-            out.fill(Qt.GlobalColor.transparent)
-            q = QPainter(out)
-            q.drawPixmap(0, 0, pm)
-            q.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
-            q.fillRect(out.rect(), _qcolor(color, 0.85))
-            q.end()
-            cache = self._tint_cache[color] = (pm, out)
-        return cache[1]
-
-    def _draw_tape(self, p, w, h):
-        unit = self._tape_unit(h)
-        y = h - unit.height()
-        x = -((self.t * theme.px(90, h)) % unit.width())
-        while x < w:
-            p.drawPixmap(int(x), y, unit)
-            x += unit.width()
-        p.setPen(QPen(_qcolor(theme.PUNK_PINK, 0.9), max(2.0, h / 360)))
-        p.drawLine(QPointF(0, y), QPointF(w, y))
+    def _draw_meters(self, p, lay):
+        """名稱在底圖；格子每幀畫：亮格＝走路人形目前的代表色、熄滅格 SURFACE、峰值格 ACID，整列 ROW_ALPHA。"""
+        alpha = theme.TUNE["ROW_ALPHA"]
+        colors = {"lit": _qcolor(self.walker.color, alpha), "off": _qcolor(theme.SURFACE, alpha), "peak": _qcolor(theme.ACID, theme.TUNE["PEAK_ALPHA"])}
+        p.setPen(Qt.PenStyle.NoPen)
+        for meter, row in zip(self.meters, lay.cells):
+            for state, rect in zip(meter.states(), row):
+                p.fillRect(rect, colors[state])

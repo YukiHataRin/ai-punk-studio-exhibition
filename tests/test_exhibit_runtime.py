@@ -15,7 +15,8 @@ from types import SimpleNamespace
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
-from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtCore import QObject, QPoint, Qt, Signal
+from PySide6.QtGui import QColor, QPainter
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QWidget
 
@@ -24,7 +25,9 @@ from aipunk_studio.core.types import Skeleton3D, TrackedPerson
 from aipunk_studio.exhibit.contracts import (
     EventKind, ExhibitConfig, SceneState, Supervisor, SupervisorSnapshot, SupervisorStatus,
 )
+from aipunk_studio.exhibit import theme
 from aipunk_studio.exhibit.kiosk_window import KioskWindow
+from aipunk_studio.exhibit.widgets import scan_wipe
 from aipunk_studio.exhibit.scene_state import VisitorSceneTracker
 from aipunk_studio.exhibit.supervisor import CaptureSupervisor
 from aipunk_studio.sensors.discovery import Camera
@@ -826,6 +829,23 @@ class KioskWindowTest(unittest.TestCase):
         self.assertEqual(self.screens["idle"].scenes, [SceneState.IDLE])
         self.assertEqual(self.screens["visitor"].scenes, [SceneState.IDLE])
 
+    def test_supervisor_status_reaches_idle_screen_only_on_change(self):
+        """待機頁右下角的狀態點：Supervisor 狀態改變時才通知一次；沒有 set_status 的頁面也不能出錯。"""
+        w = self.make()
+        got = []
+        self.screens["idle"].set_status = got.append
+        w.tick()
+        w.tick()
+        self.assertEqual(got, [SupervisorStatus.RUNNING])
+        self.sup.status = SupervisorStatus.RECONNECTING
+        w.tick()
+        w.tick()
+        self.assertEqual(got, [SupervisorStatus.RUNNING, SupervisorStatus.RECONNECTING])
+
+        w2 = self.make()                       # 假頁面沒有 set_status
+        self.sup.status = SupervisorStatus.FAILED
+        w2.tick()
+
     def test_factories_receive_expected_arguments(self):
         w = self.make(enable_3d=False, playback=Path("rec"), segmentation=False)
         self.assertEqual(self.screens["visitor"].kwargs, {"enable_3d": False})
@@ -1074,6 +1094,452 @@ class KioskWindowTest(unittest.TestCase):
             push()
             time.sleep(0.01)
         self.assertIs(w.stack.currentWidget(), screens["idle"])
+
+
+# =====================================================================================
+# 掃描轉場（待機頁 ↔ 觀眾頁）
+# =====================================================================================
+
+IDLE_RGB = (0x80, 0x20, 0x20)       # 假待機頁（紅褐）
+VISITOR_RGB = (0x20, 0x40, 0x80)    # 假觀眾頁（藍）
+
+
+class ColorScreen(FakeScreen):
+    """填單色的假頁面，方便從 grab() 的像素判斷哪一邊是哪一頁。"""
+
+    def __init__(self, rgb, exhibit=None, **kwargs):
+        super().__init__(exhibit, **kwargs)
+        self.rgb = rgb
+        self.presses = 0
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor(*self.rgb))
+        painter.end()
+
+    def mousePressEvent(self, event):
+        self.presses += 1
+
+
+def rgb_at(image, x, y):
+    c = image.pixelColor(x, y)
+    return (c.red(), c.green(), c.blue())
+
+
+ACID_RGB = (QColor(theme.ACID).red(), QColor(theme.ACID).green(), QColor(theme.ACID).blue())
+
+
+class ScanWipeGeometryTest(unittest.TestCase):
+    def test_down_endpoints_and_no_seam(self):
+        g0 = scan_wipe.wipe_geometry(scan_wipe.SCAN_DOWN, 0.0, 1080, 6)
+        self.assertEqual(g0, (-6, 0, 1080))                      # 線在畫面外，舊頁佔滿
+        g1 = scan_wipe.wipe_geometry(scan_wipe.SCAN_DOWN, 1.0, 1080, 6)
+        self.assertEqual((g1.line_top, g1.old_y0, g1.old_y1), (1080, 1080, 1080))   # 線離開，舊頁為空
+        g = scan_wipe.wipe_geometry(scan_wipe.SCAN_DOWN, 0.5, 1080, 6)
+        self.assertEqual(g.old_y0, g.line_top + 6)               # 舊頁緊貼線的下緣，沒有縫
+
+    def test_up_endpoints_and_no_seam(self):
+        g0 = scan_wipe.wipe_geometry(scan_wipe.SCAN_UP, 0.0, 1080, 6)
+        self.assertEqual(g0, (1080, 0, 1080))
+        g1 = scan_wipe.wipe_geometry(scan_wipe.SCAN_UP, 1.0, 1080, 6)
+        self.assertEqual((g1.line_top, g1.old_y0, g1.old_y1), (-6, 0, 0))
+        g = scan_wipe.wipe_geometry(scan_wipe.SCAN_UP, 0.5, 1080, 6)
+        self.assertEqual(g.old_y1, g.line_top)                   # 舊頁緊貼線的上緣
+
+    def test_monotonic(self):
+        for direction in (scan_wipe.SCAN_DOWN, scan_wipe.SCAN_UP):
+            tops = [scan_wipe.wipe_geometry(direction, i / 50, 720, 4).line_top for i in range(51)]
+            self.assertEqual(tops, sorted(tops, reverse=direction == scan_wipe.SCAN_UP))
+
+    def test_constants(self):
+        self.assertEqual(scan_wipe.ENTER_SECONDS, 0.45)
+        self.assertEqual(scan_wipe.EXIT_SECONDS, theme.T_SCENE)
+        self.assertEqual(scan_wipe.EXIT_SECONDS, 0.60)
+        self.assertEqual(scan_wipe.LINE_PX, 6)
+
+
+class ScanWipeKioskTest(unittest.TestCase):
+    def make(self, show=True, **kwargs):
+        exhibit = dataclasses.replace(ExhibitConfig(), auto_start=False, fullscreen=False, hide_cursor=False)
+        self.screens = {}
+        self.clock = [100.0]
+
+        def idle(e):
+            self.screens["idle"] = ColorScreen(IDLE_RGB, e)
+            return self.screens["idle"]
+
+        def visitor(e, enable_3d=True):
+            self.screens["visitor"] = ColorScreen(VISITOR_RGB, e, enable_3d=enable_3d)
+            return self.screens["visitor"]
+
+        window = KioskWindow(CFG, exhibit_cfg=exhibit, supervisor_factory=FakeSupervisor, tracker_factory=FakeTracker,
+                             card_builder_factory=FakeCardBuilder, idle_screen_factory=idle,
+                             visitor_screen_factory=visitor, wipe_clock=lambda: self.clock[0], **kwargs)
+        window.timer.stop()
+        self.addCleanup(window.close)
+        if show:
+            window.show()
+            APP.processEvents()
+        self.window, self.sup, self.tracker = window, window.supervisor, window.tracker
+        self.idle, self.visitor, self.wipe = self.screens["idle"], self.screens["visitor"], window.wipe
+        return window
+
+    def enter(self, w):
+        self.tracker.script = [([ev(EventKind.SCENE_ENTER), ev(EventKind.VISITOR_ARRIVE, 1)], {1})]
+        self.sup.queue = [frame(1)]
+        w.tick()
+
+    def exit(self, w):
+        self.tracker.script = [([ev(EventKind.VISITOR_LEAVE, 1), ev(EventKind.SCENE_EXIT)], set())]
+        self.sup.queue = [frame()]
+        w.tick()
+
+    def image(self, w):
+        return w.stack.grab().toImage()
+
+    # ---- 啟動與不轉場 ----
+    def test_startup_does_not_wipe(self):
+        w = self.make()
+        self.assertFalse(self.wipe.active)
+        self.assertFalse(self.wipe.isVisible())
+        self.assertIsNone(self.wipe.snapshot)
+        self.assertFalse(self.wipe.timer_active)
+        self.assertIs(w.stack.currentWidget(), self.idle)
+
+    def test_no_wipe_when_already_on_target_page(self):
+        w = self.make()
+        w.tick()                                  # RUNNING 但沒有影格、沒有事件：仍是待機頁
+        self.sup.queue = [frame()]
+        w.tick()
+        self.assertFalse(self.wipe.active)
+        self.enter(w)
+        self.assertTrue(self.wipe.active)
+        self.wipe.advance(0.2)
+        elapsed = self.wipe.elapsed
+        self.sup.queue = [frame(1)]               # 已在觀眾頁，沒有事件：不重啟轉場
+        w.tick()
+        w.tick()
+        self.assertEqual(self.wipe.elapsed, elapsed)
+        self.assertEqual(self.wipe.direction, scan_wipe.SCAN_DOWN)
+
+    def test_forced_idle_when_already_idle_does_not_wipe(self):
+        w = self.make()
+        for status in (SupervisorStatus.LOADING, SupervisorStatus.RECONNECTING, SupervisorStatus.FAILED):
+            self.sup.status = status
+            w.tick()
+            self.assertFalse(self.wipe.active, status)
+
+    def test_no_wipe_when_window_not_shown(self):
+        w = self.make(show=False)
+        self.enter(w)
+        self.assertIs(w.stack.currentWidget(), self.visitor)
+        self.assertFalse(self.wipe.active)
+        self.assertFalse(self.wipe.isVisible())
+
+    # ---- ENTER ----
+    def test_enter_scans_down_for_045s_and_switches_page_immediately(self):
+        w = self.make()
+        self.enter(w)
+        self.assertIs(w.stack.currentWidget(), self.visitor)        # 新頁立刻就位
+        self.assertEqual(self.visitor.scenes[-1], SceneState.ACTIVE)
+        self.assertEqual(len(self.visitor.frames), 1)               # 新頁照常收到 show_frame
+        self.assertTrue(self.wipe.active)
+        self.assertTrue(self.wipe.isVisible())
+        self.assertEqual(self.wipe.direction, scan_wipe.SCAN_DOWN)
+        self.assertEqual(self.wipe.duration, 0.45)
+        self.assertTrue(self.wipe.timer_active)
+        self.sup.queue = [frame(1)]
+        w.tick()                                                    # 轉場中新頁也持續收影格
+        self.assertEqual(len(self.visitor.frames), 2)
+        self.wipe.advance(0.44)
+        self.assertTrue(self.wipe.active)
+        self.wipe.advance(0.02)
+        self.assertFalse(self.wipe.active)
+
+    def test_enter_pixels_at_progress_points(self):
+        w = self.make()
+        self.enter(w)
+        H, W, L = self.wipe.height(), self.wipe.width(), self.wipe.line_px
+        x = W // 2
+        self.wipe.seek(0.0)                                         # 進度 0：完全是舊頁（待機頁）
+        img = self.image(w)
+        for y in (0, H // 2, H - 1):
+            self.assertEqual(rgb_at(img, x, y), IDLE_RGB, y)
+        for frac in (0.25, 0.5, 0.75):
+            self.wipe.seek(0.45 * frac)
+            g = self.wipe.geometry_now()
+            img = self.image(w)
+            self.assertEqual(rgb_at(img, x, g.line_top + L // 2), ACID_RGB)
+            self.assertEqual(rgb_at(img, x, g.line_top + L - 1), ACID_RGB)
+            self.assertEqual(rgb_at(img, x, g.line_top + L), IDLE_RGB)       # 線下方：舊頁（待機）
+            self.assertEqual(rgb_at(img, x, g.line_top - 1), VISITOR_RGB)    # 線上方：新頁（觀眾）
+            self.assertEqual(rgb_at(img, x, 0), VISITOR_RGB)
+            self.assertEqual(rgb_at(img, x, H - 1), IDLE_RGB)
+        mid = self.wipe.geometry_now()
+        self.assertGreater(mid.line_top, H // 2 - 1 - L)            # 0.75 比 0.5 更靠下
+        self.wipe.seek(0.45)                                        # 進度 1：完全是新頁、覆蓋層已收
+        img = self.image(w)
+        for y in (0, H // 2, H - 1):
+            self.assertEqual(rgb_at(img, x, y), VISITOR_RGB, y)
+        self.assertFalse(self.wipe.isVisible())
+
+    def test_down_line_moves_down_over_time(self):
+        w = self.make()
+        self.enter(w)
+        tops = []
+        for _ in range(9):
+            self.wipe.advance(0.45 / 10)
+            tops.append(self.wipe.geometry_now().line_top)
+        self.assertEqual(tops, sorted(tops))
+        self.assertLess(tops[0], tops[-1])
+
+    # ---- EXIT ----
+    def test_exit_scans_up_for_060s(self):
+        w = self.make()
+        self.enter(w)
+        self.wipe.advance(1.0)
+        self.assertFalse(self.wipe.active)
+        self.exit(w)
+        self.assertIs(w.stack.currentWidget(), self.idle)
+        self.assertTrue(self.wipe.active)
+        self.assertEqual(self.wipe.direction, scan_wipe.SCAN_UP)
+        self.assertEqual(self.wipe.duration, theme.T_SCENE)
+        self.assertEqual(self.wipe.duration, 0.60)
+        self.wipe.advance(0.59)
+        self.assertTrue(self.wipe.active)
+        self.wipe.advance(0.02)
+        self.assertFalse(self.wipe.active)
+
+    def test_exit_pixels_at_progress_points(self):
+        w = self.make()
+        self.enter(w)
+        self.wipe.advance(1.0)
+        self.exit(w)
+        H, W, L = self.wipe.height(), self.wipe.width(), self.wipe.line_px
+        x = W // 2
+        self.wipe.seek(0.0)                                         # 進度 0：完全是舊頁（觀眾頁）
+        img = self.image(w)
+        for y in (0, H // 2, H - 1):
+            self.assertEqual(rgb_at(img, x, y), VISITOR_RGB, y)
+        for frac in (0.25, 0.5, 0.75):
+            self.wipe.seek(0.60 * frac)
+            g = self.wipe.geometry_now()
+            img = self.image(w)
+            self.assertEqual(rgb_at(img, x, g.line_top + L // 2), ACID_RGB)
+            self.assertEqual(rgb_at(img, x, g.line_top + L), IDLE_RGB)       # 線下方：已是待機頁
+            self.assertEqual(rgb_at(img, x, g.line_top - 1), VISITOR_RGB)    # 線上方：仍是觀眾頁
+            self.assertEqual(rgb_at(img, x, 0), VISITOR_RGB)
+            self.assertEqual(rgb_at(img, x, H - 1), IDLE_RGB)
+        self.wipe.seek(0.60)                                        # 進度 1：完全是待機頁
+        img = self.image(w)
+        for y in (0, H // 2, H - 1):
+            self.assertEqual(rgb_at(img, x, y), IDLE_RGB, y)
+
+    def test_exit_line_moves_up_over_time(self):
+        w = self.make()
+        self.enter(w)
+        self.wipe.advance(1.0)
+        self.exit(w)
+        tops = []
+        for _ in range(9):
+            self.wipe.advance(0.06)
+            tops.append(self.wipe.geometry_now().line_top)
+        self.assertEqual(tops, sorted(tops, reverse=True))
+        self.assertGreater(tops[0], tops[-1])
+
+    # ---- 結束後清理 ----
+    def test_finished_hides_overlay_and_releases_snapshot(self):
+        w = self.make()
+        done = []
+        self.wipe.finished.connect(lambda: done.append(1))
+        self.enter(w)
+        self.assertIsNotNone(self.wipe.snapshot)
+        self.wipe.advance(0.5)
+        self.assertEqual(done, [1])
+        self.assertFalse(self.wipe.active)
+        self.assertFalse(self.wipe.isVisible())
+        self.assertIsNone(self.wipe.snapshot)
+        self.assertFalse(self.wipe.timer_active)
+        self.wipe.advance(1.0)                                      # 結束後再推進不會出事、也不重複發訊號
+        self.assertEqual(done, [1])
+
+    def test_timer_driven_by_injected_clock(self):
+        w = self.make()
+        self.enter(w)
+        self.assertTrue(self.wipe.timer_active)
+        self.clock[0] += 0.2
+        self.wipe._on_timer()
+        self.assertAlmostEqual(self.wipe.elapsed, 0.2)
+        self.clock[0] += 0.3
+        self.wipe._on_timer()
+        self.assertFalse(self.wipe.active)
+        self.assertFalse(self.wipe.timer_active)
+
+    def test_close_cancels_wipe(self):
+        w = self.make()
+        self.enter(w)
+        w.close()
+        self.assertFalse(self.wipe.active)
+        self.assertFalse(self.wipe.timer_active)
+        self.assertIsNone(self.wipe.snapshot)
+
+    def test_resize_during_wipe_ends_it_cleanly(self):
+        w = self.make()
+        self.enter(w)
+        w.resize(900, 600)
+        APP.processEvents()
+        self.assertFalse(self.wipe.active)
+        self.assertFalse(self.wipe.isVisible())
+        self.assertEqual(rgb_at(self.image(w), 10, 10), VISITOR_RGB)
+
+    # ---- 轉場中反向 ----
+    def test_reverse_during_wipe_continues_cleanly(self):
+        w = self.make()
+        self.enter(w)
+        self.wipe.advance(0.1)
+        H, W = self.wipe.height(), self.wipe.width()
+        before = self.wipe.geometry_now()
+        self.exit(w)                                                # 0.1 秒後立刻反向
+        self.assertIs(w.stack.currentWidget(), self.idle)
+        self.assertTrue(self.wipe.active)
+        self.assertEqual(self.wipe.direction, scan_wipe.SCAN_UP)
+        self.assertEqual(self.wipe.elapsed, 0.0)
+        # 接續：反向開始的第一刻，畫面與反向前一致（上方觀眾頁、下方待機頁），沒有跳動
+        img = self.image(w)
+        self.assertEqual(rgb_at(img, W // 2, max(0, before.line_top - 4)), VISITOR_RGB)
+        self.assertEqual(rgb_at(img, W // 2, H - 1), IDLE_RGB)
+        self.wipe.advance(0.3)
+        self.assertEqual(self.wipe.direction, scan_wipe.SCAN_UP)
+        self.wipe.advance(0.5)
+        self.assertFalse(self.wipe.active)
+        self.assertFalse(self.wipe.isVisible())
+        self.assertIsNone(self.wipe.snapshot)
+        img = self.image(w)
+        for y in (0, H // 2, H - 1):                                # 沒有殘影：完整待機頁
+            self.assertEqual(rgb_at(img, W // 2, y), IDLE_RGB, y)
+
+    def test_flip_flop_many_times_never_gets_stuck(self):
+        w = self.make()
+        for i in range(6):
+            self.enter(w) if i % 2 == 0 else self.exit(w)
+            self.wipe.advance(0.05)
+            self.assertTrue(self.wipe.active)
+        self.wipe.advance(2.0)
+        self.assertFalse(self.wipe.active)
+        self.assertFalse(self.wipe.isVisible())
+        self.assertIs(w.stack.currentWidget(), self.idle)
+        self.assertEqual(rgb_at(self.image(w), 5, 5), IDLE_RGB)
+
+    # ---- 非 RUNNING 強制待機 ----
+    def test_forced_idle_wipes_when_leaving_visitor_page(self):
+        w = self.make()
+        self.enter(w)
+        self.wipe.advance(1.0)
+        for status in (SupervisorStatus.RECONNECTING, SupervisorStatus.LOADING, SupervisorStatus.FAILED):
+            self.sup.status = SupervisorStatus.RUNNING
+            self.enter(w) if w.stack.currentWidget() is self.idle else None
+            self.wipe.advance(1.0)
+            self.sup.status = status
+            w.tick()
+            self.assertIs(w.stack.currentWidget(), self.idle, status)
+            self.assertTrue(self.wipe.active, status)
+            self.assertEqual(self.wipe.direction, scan_wipe.SCAN_UP)
+            self.assertEqual(self.wipe.duration, 0.60)
+            w.tick()                                                # 持續非 RUNNING：不重啟轉場
+            self.assertEqual(self.wipe.elapsed, 0.0)
+            self.wipe.advance(1.0)
+            self.assertFalse(self.wipe.active)
+
+    # ---- 事件與疊放順序 ----
+    def test_overlay_does_not_intercept_events(self):
+        w = self.make()
+        self.assertTrue(self.wipe.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents))
+        self.assertEqual(self.wipe.focusPolicy(), Qt.FocusPolicy.NoFocus)
+        self.enter(w)
+        self.wipe.advance(0.2)
+        center = QPoint(w.stack.width() // 2, w.stack.height() // 2)
+        self.assertIs(w.stack.childAt(center), self.visitor)        # 命中的是頁面，不是覆蓋層
+        self.assertFalse(self.wipe.hasFocus())
+        self.assertIsNot(APP.focusWidget(), self.wipe)
+
+    def test_keys_never_close_during_wipe(self):
+        w = self.make()
+        self.enter(w)
+        self.wipe.advance(0.2)
+        for key, mod in ((Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier), (Qt.Key.Key_Q, Qt.KeyboardModifier.ControlModifier),
+                         (Qt.Key.Key_F4, Qt.KeyboardModifier.NoModifier), (Qt.Key.Key_Return, Qt.KeyboardModifier.NoModifier)):
+            QTest.keyClick(w, key, mod)
+            QTest.keyClick(self.visitor, key, mod)
+        self.assertFalse(w.closing)
+        self.assertEqual(self.sup.stops, 0)
+        self.assertTrue(w.isVisible())
+        self.assertTrue(self.wipe.active)                           # 按鍵也不會中斷轉場
+
+    def test_panel_stays_on_top_through_transitions(self):
+        w = self.make()
+        w.toggle_operator_panel()
+        kids = lambda: w.stack.children()    # noqa: E731  順序即堆疊順序，最後一個在最上
+        self.enter(w)
+        self.assertIs(kids()[-1], w.panel)
+        self.assertGreater(kids().index(self.wipe), kids().index(self.visitor))
+        self.assertGreater(kids().index(w.panel), kids().index(self.wipe))
+        self.wipe.advance(1.0)
+        self.assertTrue(w.operator_panel_visible)
+        self.exit(w)
+        self.assertIs(kids()[-1], w.panel)
+        self.assertGreater(kids().index(self.wipe), kids().index(self.idle))
+        self.assertTrue(w.operator_panel_visible)
+
+    # ---- DPR 與錯誤處理 ----
+    def test_snapshot_has_logical_size_times_dpr(self):
+        w = self.make()
+        self.wipe.snapshot_dpr = 2.0
+        self.enter(w)
+        snap = self.wipe.snapshot
+        self.assertEqual(snap.devicePixelRatio(), 2.0)
+        self.assertEqual((snap.width(), snap.height()), (w.stack.width() * 2, w.stack.height() * 2))
+        self.assertEqual((snap.deviceIndependentSize().width(), snap.deviceIndependentSize().height()),
+                         (w.stack.width(), w.stack.height()))
+        self.assertEqual(rgb_at(snap.toImage(), 3, 3), IDLE_RGB)
+
+    def test_default_snapshot_is_dpr_1_offscreen(self):
+        w = self.make()
+        self.enter(w)
+        self.assertEqual(self.wipe.snapshot.devicePixelRatio(), w.stack.devicePixelRatioF())
+        self.assertEqual(self.wipe.snapshot.width(), round(w.stack.width() * w.stack.devicePixelRatioF()))
+
+    def test_snapshot_failure_falls_back_to_instant_switch(self):
+        w = self.make()
+
+        def boom(*a, **k):
+            raise RuntimeError("快照失敗")
+
+        self.wipe.begin = boom
+        with self.assertLogs("aipunk_studio.exhibit.kiosk_window", level="ERROR"):
+            self.enter(w)
+        self.assertIs(w.stack.currentWidget(), self.visitor)
+        self.assertFalse(self.wipe.active)
+        self.assertEqual(self.visitor.scenes[-1], SceneState.ACTIVE)
+
+    def test_real_idle_screen_wipe_smoke(self):
+        """待機頁用真的 IdleScreen：拍快照、轉場、結束都不出錯。"""
+        exhibit = dataclasses.replace(ExhibitConfig(), auto_start=False, fullscreen=False, hide_cursor=False)
+        w = KioskWindow(CFG, exhibit_cfg=exhibit, supervisor_factory=FakeSupervisor, tracker_factory=FakeTracker,
+                        card_builder_factory=FakeCardBuilder,
+                        visitor_screen_factory=lambda e, enable_3d=True: ColorScreen(VISITOR_RGB, e),
+                        wipe_clock=lambda: 0.0)
+        w.timer.stop()
+        self.addCleanup(w.close)
+        w.show()
+        APP.processEvents()
+        w.supervisor.queue = [frame(1)]
+        w.tracker.script = [([ev(EventKind.SCENE_ENTER), ev(EventKind.VISITOR_ARRIVE, 1)], {1})]
+        w.tick()
+        self.assertTrue(w.wipe.active)
+        self.assertFalse(w.wipe.snapshot.isNull())
+        w.wipe.advance(0.2)
+        w.wipe.advance(1.0)
+        self.assertFalse(w.wipe.active)
 
 
 if __name__ == "__main__":

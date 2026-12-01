@@ -14,7 +14,7 @@ import math
 from typing import Sequence
 
 from ..core.types import TrackedPerson
-from ..render.colors import track_hex
+from . import theme
 from .contracts import VISITOR_METRIC_BY_KEY, ExhibitConfig, VisitorCard, VisitorMetric, normalize_metric
 
 SMOOTH_TAU_S = 0.5      # 指數平滑的時間常數
@@ -48,7 +48,8 @@ class _Smoothed:
 
 
 class _TrackState:
-    def __init__(self, t: float):
+    def __init__(self, t: float, slot: int = 0):
+        self.slot = slot
         self.last_t = t
         self.last_seen = t
         self.values: dict[str, _Smoothed] = {}
@@ -89,16 +90,29 @@ class VisitorCardBuilder:
         self._states.clear()
 
     def update(self, people: Sequence[TrackedPerson], t: float) -> list[VisitorCard]:
-        cards = [self._card(p, t) for p in people]
+        current = {p.track_id for p in people}
+        cards = [self._card(p, t, current) for p in people]
         for tid in [k for k, s in self._states.items() if t - s.last_seen > FORGET_S]:
             del self._states[tid]
         return cards
 
-    def _card(self, person: TrackedPerson, t: float) -> VisitorCard:
+    def _alloc_slot(self, taken: set[int]) -> int:
+        """取最小的空名額（只看目前在場的人）；同時人數超過名額數（設定上限為 4，正常不會發生）時循環共用。"""
+        total = len(theme.VISITOR_COLORS)
+        free = [i for i in range(total) if i not in taken]
+        return free[0] if free else len(taken) % total
+
+    def _slots_of_others(self, tid: int, current: set[int]) -> set[int]:
+        return {s.slot for other, s in self._states.items() if other in current and other != tid}
+
+    def _card(self, person: TrackedPerson, t: float, current: set[int]) -> VisitorCard:
         tid = person.track_id
         state = self._states.get(tid)
         if state is None:
-            state = self._states[tid] = _TrackState(t)
+            state = self._states[tid] = _TrackState(t, self._alloc_slot(self._slots_of_others(tid, current)))
+        elif state.slot in self._slots_of_others(tid, current):
+            # 剛離開不久又回來（狀態還沒清掉）、但原本的名額已被別人用掉：重新取一個，避免兩人同色
+            state.slot = self._alloc_slot(self._slots_of_others(tid, current))
         dt = max(0.0, t - state.last_t)
         state.last_t = state.last_seen = t
 
@@ -108,11 +122,11 @@ class VisitorCardBuilder:
             raw = None if person.metrics is None else person.metrics.get(spec.source)
             value = state.smoother(spec.key).update(normalize_metric(spec, raw), t, dt)
             display = NO_VALUE_TEXT if value is None else f"{round(value * 100)}%"
-            metrics.append(VisitorMetric(spec.key, spec.label, value, display, spec.hint, estimated))
+            metrics.append(VisitorMetric(spec.key, spec.label, value, display, estimated))
 
         stature = state.smoother("stature").update(estimate_stature(person), t, dt)
         return VisitorCard(
-            track_id=tid, color=track_hex(tid),
+            track_id=tid, color=theme.VISITOR_COLORS[state.slot], slot=state.slot,
             distance_m=person.distance, distance_estimated=not person.distance_measured,
             stature_m=stature, metrics=tuple(metrics),
         )

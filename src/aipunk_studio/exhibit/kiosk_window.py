@@ -1,11 +1,14 @@
 """展場視窗：無人操作、全螢幕、給觀眾看的主視窗。
 
-版面是一個 QStackedWidget（待機頁、觀眾頁）；約 16 ms 的計時器做一輪：
+版面是一個 QStackedWidget（待機頁、觀眾頁），其上疊一層透明的 ScanWipe 覆蓋層做「掃描轉場」；約 16 ms 的計時器做一輪：
 
     supervisor.take_output() → tracker.update(people, t) → 依事件切頁並對兩頁呼叫 set_scene(state)
     → 只把「訪客」交給 card_builder.update() → visitor_screen.show_frame(out, cards)
 
 設計原則：
+- 頁面改變時走掃描轉場（widgets/scan_wipe.py）：待機→有人由上往下 0.45 秒、有人→待機由下往上 theme.T_SCENE 秒；
+  先對舊頁拍快照、**立刻**切到新頁（新頁照常收到 set_scene 與 show_frame），覆蓋層只負責還沒掃到的舊頁那一半與掃描線。
+  啟動時第一次顯示待機頁、已在目標頁、視窗尚未顯示（沒有尺寸）時不轉場。覆蓋層不攔截事件，操作員面板仍在最上層。
 - 觀眾永遠不該看到錯誤文字或卡住的畫面：Supervisor 不是 RUNNING（載入中、重連中、失敗）時，
   一律重設場景並顯示待機頁，狀態與錯誤只放在操作員面板。
 - 觀眾畫面上沒有任何操作提示。操作員用 operator_hotkey（預設 Ctrl+Shift+O）切換角落的半透明面板，
@@ -18,6 +21,7 @@ factory 簽名（預設實作與注入的假元件相同）：
     supervisor_factory(cfg, exhibit_cfg, segmentation=..., playback=...)
     tracker_factory(exhibit_cfg)、card_builder_factory(exhibit_cfg)、idle_screen_factory(exhibit_cfg)
     visitor_screen_factory(exhibit_cfg, enable_3d=...)
+wipe_clock：轉場動畫用的時鐘（預設 time.monotonic）；測試可注入固定時鐘，再用 window.wipe.advance(dt) 手動推進。
 """
 
 from __future__ import annotations
@@ -31,6 +35,7 @@ from PySide6.QtWidgets import QFrame, QLabel, QMainWindow, QPushButton, QStacked
 
 from .contracts import EventKind, ExhibitConfig, SceneState, SupervisorStatus
 from .theme import BG, BORDER, MUTED, TEXT
+from .widgets.scan_wipe import ENTER_SECONDS, EXIT_SECONDS, SCAN_DOWN, SCAN_UP, ScanWipe
 
 log = logging.getLogger(__name__)
 
@@ -119,7 +124,7 @@ class OperatorPanel(QFrame):
 class KioskWindow(QMainWindow):
     def __init__(self, cfg, segmentation=True, playback=None, supervisor_factory=None, tracker_factory=None,
                  card_builder_factory=None, idle_screen_factory=None, visitor_screen_factory=None,
-                 enable_3d=True, exhibit_cfg: ExhibitConfig | None = None, windowed=False):
+                 enable_3d=True, exhibit_cfg: ExhibitConfig | None = None, windowed=False, wipe_clock=None):
         super().__init__()
         self.cfg = cfg
         self.exhibit = exhibit_cfg or ExhibitConfig.from_cfg(cfg)
@@ -134,6 +139,7 @@ class KioskWindow(QMainWindow):
         self.tracker = (tracker_factory or default_tracker)(self.exhibit)
         self.card_builder = (card_builder_factory or default_card_builder)(self.exhibit)
         self.idle_screen = (idle_screen_factory or default_idle_screen)(self.exhibit)
+        self._shown_status = None
         self.visitor_screen = (visitor_screen_factory or default_visitor_screen)(self.exhibit, enable_3d=enable_3d)
 
         self.setWindowTitle("AI Punk Studio")
@@ -150,6 +156,7 @@ class KioskWindow(QMainWindow):
         if self.exhibit.hide_cursor and not windowed:  # 視窗模式是開發用，保留游標
             self.setCursor(Qt.CursorShape.BlankCursor)
 
+        self.wipe = ScanWipe(self.stack, clock=wipe_clock)    # 先於 panel 建立：面板永遠在覆蓋層之上
         self.panel = OperatorPanel(self.stack, self.close)
         self.panel.hide()
         self._hotkey = QShortcut(QKeySequence(self.exhibit.operator_hotkey), self)
@@ -206,6 +213,7 @@ class KioskWindow(QMainWindow):
         if not self.closing:
             self.closing = True
             self.timer.stop()
+            self.wipe.cancel()
             try:
                 self.supervisor.stop()
             except Exception:
@@ -229,7 +237,13 @@ class KioskWindow(QMainWindow):
     def _step(self):
         # 先取影格再看狀態：Supervisor 是在第一張影格被取走時才轉成 RUNNING
         result = self.supervisor.take_output()
-        if self.supervisor.snapshot.status is not SupervisorStatus.RUNNING:
+        status = self.supervisor.snapshot.status
+        if status is not self._shown_status:  # 待機頁右下角的狀態點（給操作員遠看，觀眾不會注意）
+            self._shown_status = status
+            set_status = getattr(self.idle_screen, "set_status", None)
+            if set_status is not None:
+                set_status(status)
+        if status is not SupervisorStatus.RUNNING:
             # 載入中、重連中、失敗：觀眾只看到待機頁；清掉場景與卡片，恢復後從頭開始
             self.tracker.reset()
             self.card_builder.reset()
@@ -254,13 +268,39 @@ class KioskWindow(QMainWindow):
             self.visitor_screen.show_frame(out, cards)
 
     def _apply_state(self, state):
-        """切換頁面並通知兩頁；狀態沒變時什麼都不做。"""
+        """切換頁面並通知兩頁；狀態沒變時什麼都不做。頁面確實改變時走掃描轉場（啟動第一次不轉場）。"""
         if state is self._applied_state:
             return
+        first = self._applied_state is None
         self._applied_state = state
-        self.stack.setCurrentWidget(self.visitor_screen if state is SceneState.ACTIVE else self.idle_screen)
+        target = self.visitor_screen if state is SceneState.ACTIVE else self.idle_screen
+        current = self.stack.currentWidget()
+        if not first and current is not target:
+            self._begin_wipe(current, state)
+        self.stack.setCurrentWidget(target)
+        self._restack()
         for screen in (self.idle_screen, self.visitor_screen):
             try:
                 screen.set_scene(state)
             except Exception:
                 log.exception("通知畫面場景改變失敗")
+
+    def _begin_wipe(self, old_page, state):
+        """對舊頁拍快照並啟動覆蓋層；視窗還沒顯示（沒有尺寸）或出任何錯都退回瞬間切頁，觀眾端不卡住。"""
+        try:
+            if not (self.stack.isVisible() and self.stack.width() > 0 and self.stack.height() > 0):
+                self.wipe.cancel()
+                return
+            if state is SceneState.ACTIVE:
+                self.wipe.begin(old_page, SCAN_DOWN, ENTER_SECONDS)
+            else:
+                self.wipe.begin(old_page, SCAN_UP, EXIT_SECONDS)
+        except Exception:
+            log.exception("啟動掃描轉場失敗")
+            self.wipe.cancel()
+
+    def _restack(self):
+        """QStackedLayout 切頁時會把新頁 raise 到最上面；這裡把覆蓋層與操作員面板（最上）重新排回去。"""
+        if self.wipe.active:
+            self.wipe.raise_()
+        self.panel.raise_()

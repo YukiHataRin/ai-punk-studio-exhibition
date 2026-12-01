@@ -203,7 +203,7 @@ uv sync                                            # 依新的 uv.lock 更新套
 
 | 區段 | 參數 | 說明 |
 |---|---|---|
-| `[exhibit]` | `fullscreen` `auto_start` `camera` `min_distance_m` `max_distance_m` `max_visitors` `privacy` `card_metrics` | 展場版：全螢幕、自動啟動、誰算訪客、同時人數上限、是否只顯示輪廓、資訊卡顯示的指標 |
+| `[exhibit]` | `fullscreen` `auto_start` `camera` `min_distance_m` `max_distance_m` `max_visitors` `privacy` `mirror` `view3d` `card_metrics` | 展場版：全螢幕、自動啟動、誰算訪客、同時人數上限、是否只顯示輪廓、資訊卡顯示的指標 |
 | `[webcam]` | `hfov_deg` | 一般攝影機的水平視角（預設 70°，依攝影機規格調整可讓估計距離更準）|
 | `[skeleton]` | `est_torso_m` `est_shoulder_m` | 沒有深度時估計距離用的身體尺寸 |
 | `[extrinsics]` | `translation` | 深度與 RGB 的對齊；可在介面「深度」模式用滑桿微調後填回 |

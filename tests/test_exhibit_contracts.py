@@ -36,6 +36,8 @@ class ExhibitConfigTest(unittest.TestCase):
             {"min_distance_m": 3.0, "max_distance_m": 2.0},
             {"min_distance_m": 0.0},
             {"max_visitors": 0},
+            {"max_visitors": 5},      # 訪客色只有 4 個名額
+            {"view3d": "opengl"},
             {"arrive_s": 0},
             {"leave_s": -1},
             {"idle_after_s": 0},
@@ -50,6 +52,36 @@ class ExhibitConfigTest(unittest.TestCase):
         for kwargs in bad:
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 c.ExhibitConfig(**kwargs)
+
+
+class ExhibitDesignTest(unittest.TestCase):
+    def test_visitor_slots_match_theme_colors(self):
+        from aipunk_studio.exhibit import theme
+        self.assertEqual(c.MAX_VISITORS, len(theme.VISITOR_COLORS))
+        self.assertEqual(c.MAX_VISITORS, len(theme.STRIPE_ANGLES))
+
+    def test_new_defaults(self):
+        cfg = c.ExhibitConfig()
+        self.assertTrue(cfg.mirror)
+        self.assertEqual(cfg.view3d, "painter")
+        self.assertEqual(c.VIEW3D_MODES, ("painter", "gl", "off"))
+
+    def test_card_slot_defaults_to_zero(self):
+        card = c.VisitorCard(1, "#fff", 2.0, False, None, ())
+        self.assertEqual(card.slot, 0)
+
+    def test_new_widget_protocols(self):
+        class Stage:
+            def set_scene(self, state): pass
+            def show_frame(self, out, cards): pass
+            def anchors(self): return {}
+
+        class View3D:
+            def show_people(self, people, cards): pass
+
+        self.assertIsInstance(Stage(), c.StageWidget)
+        self.assertIsInstance(View3D(), c.Stage3DWidget)
+        self.assertNotIsInstance(View3D(), c.StageWidget)
 
 
 class VisitorMetricSpecTest(unittest.TestCase):
@@ -74,9 +106,9 @@ class VisitorMetricSpecTest(unittest.TestCase):
 
 
 class NormalizeMetricTest(unittest.TestCase):
-    linear = c.VisitorMetricSpec("t", "測", "", "energy", 0.0, 10.0)
-    log = c.VisitorMetricSpec("t", "測", "", "energy", 1.0, 100.0, scale="log")
-    inverted = c.VisitorMetricSpec("t", "測", "", "sway", 0.0, 0.25, invert=True)
+    linear = c.VisitorMetricSpec("t", "測", "energy", 0.0, 10.0)
+    log = c.VisitorMetricSpec("t", "測", "energy", 1.0, 100.0, scale="log")
+    inverted = c.VisitorMetricSpec("t", "測", "sway", 0.0, 0.25, invert=True)
 
     def test_linear_and_clamp(self):
         self.assertEqual(c.normalize_metric(self.linear, 5.0), 0.5)
